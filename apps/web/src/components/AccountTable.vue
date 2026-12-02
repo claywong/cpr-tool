@@ -111,7 +111,10 @@ const label = (a: Account) => (a.status === 'pending' ? '运行' : a.status === 
           <td>{{ a.email }}</td>
           <td><span class="badge" :class="a.status">{{ LABEL[a.status] }}</span></td>
           <td>{{ a.attempts }}</td>
-          <td class="err">{{ a.error }}</td>
+          <td class="err">
+            {{ a.error }}
+            <div v-if="a.warning" class="warn">⚠ {{ a.warning }}</div>
+          </td>
           <td class="row">
             <button :disabled="locked" @click="runOne(a)">{{ label(a) }}</button>
             <button class="danger" :disabled="locked" @click="remove(a)">删除</button>

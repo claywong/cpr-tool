@@ -28,3 +28,13 @@ export function confirmRunSettings(): boolean {
     `「导入配置」有未保存的修改。本次运行仍使用已保存的配置：${describeSettings(importSettingsState.saved)}。\n\n继续运行吗？（取消后可先点「保存配置」）`,
   )
 }
+
+/** cpr 账号 status=error 时的 errorReason 中文说明。 */
+export const ERROR_REASON_LABEL: Record<string, string> = {
+  access_token_expired: '访问令牌过期',
+  credential_expired: '凭据（RT）过期',
+  credential_invalid: '凭据无效（401）',
+  account_banned: '账号被封',
+  account_unverified: '账号未验证',
+}
+export const reasonLabel = (r: string | null): string => (r ? ERROR_REASON_LABEL[r] ?? r : '')

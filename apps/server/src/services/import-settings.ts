@@ -17,6 +17,8 @@ export interface ImportSettings {
   concurrencyLimit: number | null
   proxyMode: ProxyMode
   proxyIds: string[]
+  /** 重新导入时，把上次导入记录的上游工作空间 ID 传给授权站，避免选到别的空间而在 cpr 产生重复账号 */
+  pinWorkspace: boolean
 }
 
 export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
@@ -26,6 +28,7 @@ export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
   concurrencyLimit: null, // 继承 cpr 运行参数
   proxyMode: 'none',
   proxyIds: [],
+  pinWorkspace: false,
 }
 
 const SETTINGS_KEY = 'import'
@@ -48,6 +51,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
   if (!isStringArray(merged.groupIds)) throw new SettingsError('groupIds 必须是字符串数组')
   if (!isStringArray(merged.proxyIds)) throw new SettingsError('proxyIds 必须是字符串数组')
   if (typeof merged.enabled !== 'boolean') throw new SettingsError('enabled 必须是布尔值')
+  if (typeof merged.pinWorkspace !== 'boolean') throw new SettingsError('pinWorkspace 必须是布尔值')
   if (!Number.isInteger(merged.weight) || merged.weight < 1 || merged.weight > 100) {
     throw new SettingsError('weight 必须是 1–100 的整数')
   }
@@ -66,6 +70,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
     concurrencyLimit: cl as number | null,
     proxyMode: merged.proxyMode as ProxyMode,
     proxyIds: [...new Set(merged.proxyIds)],
+    pinWorkspace: merged.pinWorkspace,
   }
 }
 

@@ -8,6 +8,8 @@ import type { AddressInfo } from 'node:net'
 export interface FakeCpr {
   url: string
   imports: string[]
+  /** 设置后，账号列表接口返回这些行（含 status、errorReason、accountId） */
+  accountRows: { id: string; email: string; status: string; errorReason: string | null; accountId: string | null }[] | null
   /** 每次导入的完整请求体 */
   importBodies: Record<string, unknown>[]
   proxies: { id: string; name: string; endpoint: string; enabled: boolean; accountCount: number }[]
@@ -23,6 +25,7 @@ export async function startFakeCpr(adminKey: string): Promise<FakeCpr> {
   const state: FakeCpr = {
     url: '',
     imports: [],
+    accountRows: null,
     importBodies: [],
     proxies: [
       { id: 'proxy_a', name: 'a', endpoint: 'http://10.0.0.1:8001', enabled: true, accountCount: 3 },
@@ -55,7 +58,8 @@ export async function startFakeCpr(adminKey: string): Promise<FakeCpr> {
     }
     if (req.method === 'GET' && url.pathname === '/api/admin/accounts') {
       const search = url.searchParams.get('search')?.toLowerCase()
-      const items = directory.filter((d) => !search || d.email.includes(search))
+      const source = state.accountRows ?? directory
+      const items = source.filter((d) => !search || d.email.includes(search))
       return send(200, { code: 200, message: 'OK', data: { items } })
     }
     if (req.method === 'POST' && url.pathname === '/api/admin/accounts/import') {

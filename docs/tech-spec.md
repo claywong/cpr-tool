@@ -306,3 +306,41 @@ cpr-tool/
 4. D8：每批 10 个账号、批间串行，是否接受。
 5. 第一版是否不做 CDK 支持和 cpr 的 `settings`（分组、权重、并发）。
 6. 授权站 `settings` 里的「Team 空间 ID」是否需要在界面中暴露。
+
+## 16. 守护（定期检查 cpr，凭据失效时自动重新导入）
+
+状态：已实现（2026-12-02），默认关闭、默认干跑。真实自动重新导入尚未用真实账号验证。
+
+### 16.1 触发条件
+
+只看 cpr 账号 `status=error`，再按 `errorReason`（源码 `gateway-core/src/account/model.rs:621`）分类：
+
+| `errorReason` | 动作 |
+|---|---|
+| `access_token_expired`、`credential_expired`、`credential_invalid` | 本地有该账号时自动重新导入（可在页面取消勾选） |
+| `account_banned`、`account_unverified` | 只告警，不重新导入（重新授权无效或需人工）。同一账号同一原因 24 小时内只记一次 |
+| 其他、空 | 忽略 |
+
+### 16.2 安全机制
+
+- 同一账号最多自动尝试 3 次，间隔 30 分钟、2 小时、6 小时；第 4 次检查时标记「已放弃」，等人处理。账号在 cpr 恢复正常后清除计数。
+- 每轮最多 3 个、每日最多 20 次（均可配置）。
+- 连续 3 次自动任务全部失败，守护自动关闭并记录事件。
+- 已有任务运行时本轮跳过。
+- 本地账号带 `warning`（cpr 中出现同邮箱多个账号）时暂停。
+- 自动模式要求开启「固定工作空间」，否则保存被拒绝，运行时降级为干跑。
+
+### 16.3 固定工作空间（pinWorkspace，导入配置中的开关，默认关闭）
+
+- 每次导入成功后，工具在 cpr 里按邮箱查到该账号，记录其上游 `accountId` 到本地 `accounts.upstream_account_id`。
+- 开启后，重新导入把它作为授权站的「Team 空间 ID」传入；一次提交只能有一个空间 ID，所以按目标空间分组后分别提交。
+- 导入后若 cpr 中同邮箱有多个账号，写入 `accounts.warning` 并在运行日志提示。
+- 未验证：授权站的「Team 空间 ID」与 cpr 的 `accountId` 是否是同一种 ID。验证方法：对已知有重复问题的账号开启后重新导入一次，看 cpr 是否仍新增账号。
+
+### 16.4 数据与接口
+
+- 表：`guard_state`（每账号尝试次数、冷却、是否放弃）、`guard_events`（最近 500 条事件）；`accounts` 新增 `upstream_account_id`、`warning`（旧库启动时自动补列）。
+- 设置存 `settings` 表键 `guard`。
+- `GET /api/guard`（设置、状态、事件）、`PUT /api/guard`、`POST /api/guard/check`（立即检查一轮；自动模式下会真实触发）。
+- 定时器：服务启动后每分钟检查是否到点，修改间隔和开关无需重启。
+- 页面：「守护」标签页；「cpr 中的全部账号」的状态列显示 `errorReason` 中文说明。

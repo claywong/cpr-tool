@@ -147,6 +147,19 @@ onMounted(load)
         </template>
       </div>
 
+      <div>
+        <h2>工作空间</h2>
+        <label>
+          <input v-model="settings.pinWorkspace" type="checkbox" />
+          重新导入时固定工作空间
+        </label>
+        <p class="muted">
+          账号属于多个工作空间（个人、Team）时，两次授权可能选中不同空间，cpr 会当作两个账号而重复。
+          开启后，重新导入会把上次记录的空间 ID 传给授权站。守护的自动模式要求开启本项。
+          首次导入没有记录，不受影响。（该做法尚未用真实账号验证）
+        </p>
+      </div>
+
       <div class="row">
         <button class="primary" :disabled="saving || locked || !dirty" @click="save">保存配置</button>
         <span v-if="locked" class="muted">任务运行中，暂不能修改</span>

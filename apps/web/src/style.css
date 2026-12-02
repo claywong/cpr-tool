@@ -29,3 +29,5 @@ th { background: #f0f2f5; }
 summary { cursor: pointer; }
 code { font-size: 12px; background: rgba(127,127,127,.15); padding: 1px 5px; border-radius: 4px; margin: 0 4px; }
 td button { white-space: nowrap; }
+.warn { color: #92400e; font-size: 12px; }
+.tabs button { margin-right: 0; }

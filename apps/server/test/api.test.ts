@@ -44,6 +44,18 @@ describe('API：cpr 账号与本地账号对照、重新导入', () => {
     expect(byEmail['bob@example.com']).toMatchObject({ localAccountId: null, localStatus: null })
   })
 
+  it('带 Content-Type: application/json 但没有请求体的 POST/DELETE 不报 400', async () => {
+    const headers = { 'content-type': 'application/json' }
+    const check = await built.app.inject({ method: 'POST', url: '/api/guard/check', headers })
+    expect(check.statusCode).toBe(200)
+    const stop = await built.app.inject({ method: 'POST', url: '/api/jobs/999/stop', headers })
+    expect(stop.statusCode).toBe(409) // 业务错误（任务不在运行），而不是请求体错误
+    const del = await built.app.inject({ method: 'DELETE', url: '/api/accounts/999', headers })
+    expect(del.statusCode).toBe(404)
+    const bad = await built.app.inject({ method: 'POST', url: '/api/accounts/import-text', headers, payload: '{oops' })
+    expect(bad.statusCode).toBe(400)
+  })
+
   it('import-text 返回新增账号的 ID，可直接用于启动运行', async () => {
     const r = await json('POST', '/api/accounts/import-text', { text: 'a@example.com----p----M\nb@example.com----p----M' })
     expect(r.data.addedIds).toEqual([1, 2])

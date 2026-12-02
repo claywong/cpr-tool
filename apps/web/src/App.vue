@@ -3,6 +3,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ApiError, api, setToken, type Account, type Health } from './api/client'
 import AccountTable from './components/AccountTable.vue'
 import CprAccounts from './components/CprAccounts.vue'
+import GuardPanel from './components/GuardPanel.vue'
 import ImportPanel from './components/ImportPanel.vue'
 import RunPanel from './components/RunPanel.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
@@ -15,7 +16,7 @@ const total = ref(0)
 const filter = ref('')
 const search = ref('')
 const page = ref(1)
-const tab = ref<'local' | 'cpr'>('local')
+const tab = ref<'local' | 'cpr' | 'guard'>('local')
 const cprRefresh = ref(0)
 const needToken = ref(false)
 const tokenInput = ref('')
@@ -78,6 +79,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <div class="row tabs">
         <button :class="{ primary: tab === 'local' }" @click="tab = 'local'">本地账号</button>
         <button :class="{ primary: tab === 'cpr' }" @click="tab = 'cpr'">cpr 中的全部账号</button>
+        <button :class="{ primary: tab === 'guard' }" @click="tab = 'guard'">守护</button>
       </div>
       <AccountTable
         v-if="tab === 'local'"
@@ -91,7 +93,8 @@ onBeforeUnmount(() => window.clearInterval(timer))
         :locked="health?.runningJobId != null"
         @changed="onChanged"
       />
-      <CprAccounts v-else :refresh-key="cprRefresh" :locked="health?.runningJobId != null" @changed="onChanged" />
+      <CprAccounts v-else-if="tab === 'cpr'" :refresh-key="cprRefresh" :locked="health?.runningJobId != null" @changed="onChanged" />
+      <GuardPanel v-else />
     </template>
   </div>
 </template>

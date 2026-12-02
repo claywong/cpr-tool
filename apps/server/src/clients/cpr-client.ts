@@ -29,6 +29,10 @@ export interface CprAccount {
   name: string
   status: string
   errorMessage: string | null
+  /** status=error 时的具体原因，如 access_token_expired、credential_invalid */
+  errorReason: string | null
+  /** 上游工作空间 ID（ChatGPT account id） */
+  upstreamAccountId: string | null
   planType: string
   enabled: boolean
   hasRefreshToken: boolean
@@ -155,12 +159,25 @@ export class CprClient {
       name: String(i.name ?? ''),
       status: String(i.status ?? ''),
       errorMessage: (i.errorMessage as string | null) ?? null,
+      errorReason: (i.errorReason as string | null) ?? null,
+      upstreamAccountId: (i.accountId as string | null) ?? null,
       planType: String(i.planTypeDisplay ?? ''),
       enabled: Boolean(i.enabled),
       hasRefreshToken: Boolean(i.hasRefreshToken),
       addedAt: String(i.addedAt ?? ''),
     }))
     return { items, page: data.page ?? { page: 1, pageSize: items.length, total: items.length, totalPages: 1 } }
+  }
+
+  /** 读取 cpr 的全部账号（自动翻页，只读）。 */
+  async listAllAccounts(): Promise<CprAccount[]> {
+    const out: CprAccount[] = []
+    for (let page = 1; page <= 50; page += 1) {
+      const r = await this.listAccounts({ page, pageSize: 100 })
+      out.push(...r.items)
+      if (page >= r.page.totalPages || r.items.length === 0) break
+    }
+    return out
   }
 
   /** 列出 cpr 的账号分组（只读）。 */

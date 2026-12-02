@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { loadConfig, ConfigError } from '../src/config'
 import { FieldCrypto } from '../src/db/crypto'
 import { scrub } from '../src/lib/mask'
+import { formatCst } from '../src/services/guard'
 import { parseAccountLines } from '../src/lib/parse-accounts'
 
 describe('parseAccountLines', () => {
@@ -56,5 +57,12 @@ describe('loadConfig', () => {
     expect(c.host).toBe('127.0.0.1')
     expect(c.batchSize).toBe(10)
     expect(c.headless).toBe(true)
+  })
+})
+
+describe('formatCst', () => {
+  it('UTC 时间转东八区', () => {
+    expect(formatCst('2026-12-02T05:08:09.163Z')).toBe('2026-12-02 13:08:09')
+    expect(formatCst('2026-12-02T20:30:00Z')).toBe('2026-12-03 04:30:00') // 跨日
   })
 })

@@ -8,6 +8,8 @@ import type { AppConfig } from './config'
 import { FieldCrypto } from './db/crypto'
 import { Repository } from './db/repository'
 import { registerApi } from './routes/api'
+import { registerGuardApi } from './routes/guard'
+import { GuardService } from './services/guard'
 import { ImportSettingsService } from './services/import-settings'
 import { JobRunner } from './services/job-runner'
 
@@ -19,12 +21,15 @@ export interface BuiltApp {
   app: FastifyInstance
   repo: Repository
   runner: JobRunner
+  guard: GuardService
 }
 
 export interface BuildOptions {
   config: AppConfig
   authSite: AuthSiteClient
   cpr?: CprClient
+  /** 测试注入时钟 */
+  now?: () => Date
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -33,8 +38,20 @@ function safeEqual(a: string, b: string): boolean {
   return ba.length === bb.length && timingSafeEqual(ba, bb)
 }
 
-export async function buildApp({ config, authSite, cpr }: BuildOptions): Promise<BuiltApp> {
+export async function buildApp({ config, authSite, cpr, now }: BuildOptions): Promise<BuiltApp> {
   const app = Fastify({ logger: { level: 'info', redact: ['req.headers.authorization', 'req.headers["x-api-key"]'] } })
+  // 允许 Content-Type: application/json 但没有请求体（如 POST /api/guard/check、DELETE）。
+  // Fastify 默认对这种请求返回 400 "Body cannot be empty"。
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
+    if (typeof body !== 'string' || body.trim() === '') return done(null, undefined)
+    try {
+      done(null, JSON.parse(body))
+    } catch {
+      const err = new Error('请求体不是合法 JSON') as Error & { statusCode: number }
+      err.statusCode = 400
+      done(err, undefined)
+    }
+  })
   const repo = new Repository(config.dbPath, new FieldCrypto(config.toolSecret))
   repo.recoverInterrupted()
   const cprClient = cpr ?? new CprClient(config.cprUrl, config.cprAdminKey)
@@ -46,6 +63,8 @@ export async function buildApp({ config, authSite, cpr }: BuildOptions): Promise
     { batchSize: config.batchSize, batchTimeoutMs: config.batchTimeoutMs },
     importSettings,
   )
+
+  const guard = new GuardService(repo, cprClient, runner, importSettings, now)
 
   // D10：设置 TOOL_TOKEN 后，所有 /api/* 要求 Bearer 令牌（SSE 可用 ?token=）。
   if (config.toolToken) {
@@ -62,6 +81,7 @@ export async function buildApp({ config, authSite, cpr }: BuildOptions): Promise
   }
 
   registerApi(app, { repo, cpr: cprClient, runner, importSettings })
+  registerGuardApi(app, guard, repo)
 
   if (existsSync(config.publicDir)) {
     await app.register(fastifyStatic, { root: config.publicDir })
@@ -71,6 +91,9 @@ export async function buildApp({ config, authSite, cpr }: BuildOptions): Promise
     })
   }
 
-  app.addHook('onClose', async () => repo.close())
-  return { app, repo, runner }
+  app.addHook('onClose', async () => {
+    guard.stop()
+    repo.close()
+  })
+  return { app, repo, runner, guard }
 }

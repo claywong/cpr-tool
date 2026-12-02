@@ -31,6 +31,10 @@ export interface AccountView {
   attempts: number
   hasRt: boolean
   cprAccountId: string | null
+  /** 上次导入时 cpr 记录的上游工作空间 ID，用于重新导入时固定空间 */
+  upstreamAccountId: string | null
+  /** 非致命提醒，例如 cpr 中出现同邮箱的多个账号 */
+  warning: string | null
   createdAt: string
   updatedAt: string
 }
@@ -42,6 +46,24 @@ export interface AccountSecrets {
   mfaSecret: string
   rt: string | null
   status: AccountStatus
+  upstreamAccountId: string | null
+}
+
+export interface GuardStateRow {
+  accountId: number
+  attempts: number
+  nextAllowedAt: string | null
+  paused: boolean
+  lastAlertReason: string | null
+}
+
+export interface GuardEventRow {
+  id: number
+  at: string
+  kind: string
+  email: string | null
+  reason: string | null
+  message: string | null
 }
 
 export type JobStatus = 'running' | 'finished' | 'stopped'
@@ -73,6 +95,8 @@ interface AccountRow {
   error: string | null
   attempts: number
   cpr_account_id: string | null
+  upstream_account_id: string | null
+  warning: string | null
   created_at: string
   updated_at: string
 }
@@ -87,6 +111,8 @@ const toView = (r: AccountRow): AccountView => ({
   attempts: r.attempts,
   hasRt: r.rt_enc !== null,
   cprAccountId: r.cpr_account_id,
+  upstreamAccountId: r.upstream_account_id,
+  warning: r.warning,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 })
@@ -120,6 +146,22 @@ export class Repository {
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS guard_state (
+        account_id INTEGER PRIMARY KEY,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_allowed_at TEXT,
+        paused INTEGER NOT NULL DEFAULT 0,
+        last_alert_reason TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS guard_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        email TEXT,
+        reason TEXT,
+        message TEXT
+      );
       CREATE TABLE IF NOT EXISTS jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         status TEXT NOT NULL,
@@ -136,6 +178,14 @@ export class Repository {
         PRIMARY KEY (job_id, account_id)
       );
     `)
+    this.addColumnIfMissing('accounts', 'upstream_account_id', 'TEXT')
+    this.addColumnIfMissing('accounts', 'warning', 'TEXT')
+  }
+
+  /** 旧库升级：缺列时补列（SQLite 不支持 ADD COLUMN IF NOT EXISTS）。 */
+  private addColumnIfMissing(table: string, column: string, type: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
+    if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`)
   }
 
   close(): void {
@@ -254,6 +304,7 @@ export class Repository {
       mfaSecret: this.crypto.decrypt(r.mfa_secret_enc),
       rt: r.rt_enc ? this.crypto.decrypt(r.rt_enc) : null,
       status: r.status,
+      upstreamAccountId: r.upstream_account_id,
     }
   }
 
@@ -276,8 +327,67 @@ export class Repository {
       .run(cprAccountId, now(), id)
   }
 
+  setUpstream(id: number, upstreamAccountId: string | null): void {
+    this.db.prepare('UPDATE accounts SET upstream_account_id=?, updated_at=? WHERE id=?').run(upstreamAccountId, now(), id)
+  }
+
+  setWarning(id: number, warning: string | null): void {
+    this.db.prepare('UPDATE accounts SET warning=?, updated_at=? WHERE id=?').run(warning, now(), id)
+  }
+
   delete(id: number): boolean {
     return this.db.prepare('DELETE FROM accounts WHERE id=?').run(id).changes > 0
+  }
+
+  // ---------- guard ----------
+
+  getGuardState(accountId: number): GuardStateRow | null {
+    const r = this.db.prepare('SELECT * FROM guard_state WHERE account_id=?').get(accountId) as
+      | { account_id: number; attempts: number; next_allowed_at: string | null; paused: number; last_alert_reason: string | null }
+      | undefined
+    return r
+      ? { accountId: r.account_id, attempts: r.attempts, nextAllowedAt: r.next_allowed_at, paused: r.paused === 1, lastAlertReason: r.last_alert_reason }
+      : null
+  }
+
+  listGuardStates(): GuardStateRow[] {
+    const rows = this.db.prepare('SELECT account_id FROM guard_state').all() as { account_id: number }[]
+    return rows.flatMap((r) => this.getGuardState(r.account_id) ?? [])
+  }
+
+  saveGuardState(s: GuardStateRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO guard_state (account_id, attempts, next_allowed_at, paused, last_alert_reason, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id) DO UPDATE SET attempts=excluded.attempts, next_allowed_at=excluded.next_allowed_at,
+           paused=excluded.paused, last_alert_reason=excluded.last_alert_reason, updated_at=excluded.updated_at`,
+      )
+      .run(s.accountId, s.attempts, s.nextAllowedAt, s.paused ? 1 : 0, s.lastAlertReason, now())
+  }
+
+  deleteGuardState(accountId: number): void {
+    this.db.prepare('DELETE FROM guard_state WHERE account_id=?').run(accountId)
+  }
+
+  addGuardEvent(kind: string, email: string | null, reason: string | null, message: string | null): void {
+    this.db
+      .prepare('INSERT INTO guard_events (at, kind, email, reason, message) VALUES (?, ?, ?, ?, ?)')
+      .run(now(), kind, email, reason, message)
+    // 只保留最近 500 条
+    this.db.prepare('DELETE FROM guard_events WHERE id <= (SELECT MAX(id) FROM guard_events) - 500').run()
+  }
+
+  listGuardEvents(limit = 100): GuardEventRow[] {
+    return this.db
+      .prepare('SELECT id, at, kind, email, reason, message FROM guard_events ORDER BY id DESC LIMIT ?')
+      .all(limit) as GuardEventRow[]
+  }
+
+  countGuardEventsSince(kind: string, sinceIso: string): number {
+    return (
+      this.db.prepare('SELECT COUNT(*) c FROM guard_events WHERE kind=? AND at>=?').get(kind, sinceIso) as { c: number }
+    ).c
   }
 
   // ---------- settings ----------

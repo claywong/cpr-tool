@@ -90,8 +90,17 @@ export class JobRunner extends EventEmitter {
         if (this.stopRequested) break
         await this.importOne(jobId, s, s.rt as string)
       }
-      for (let i = 0; i < needAuth.length && !this.stopRequested; i += this.cfg.batchSize) {
-        await this.authAndImport(jobId, needAuth.slice(i, i + this.cfg.batchSize), opts)
+      // 授权站的「Team 空间 ID」是整次提交共用的，所以按目标空间分组再分批
+      const pin = this.importSettings.get().pinWorkspace
+      const groups = new Map<string, AccountSecrets[]>()
+      for (const s of needAuth) {
+        const ws = (pin && s.upstreamAccountId) || opts.workspaceId || ''
+        groups.set(ws, [...(groups.get(ws) ?? []), s])
+      }
+      for (const [ws, list] of groups) {
+        for (let i = 0; i < list.length && !this.stopRequested; i += this.cfg.batchSize) {
+          await this.authAndImport(jobId, list.slice(i, i + this.cfg.batchSize), opts, ws || undefined)
+        }
       }
     } catch (e) {
       this.log(jobId, `任务异常：${scrub(e instanceof Error ? e.message : String(e))}`)
@@ -102,13 +111,19 @@ export class JobRunner extends EventEmitter {
     }
   }
 
-  private async authAndImport(jobId: number, batch: AccountSecrets[], opts: JobOptions): Promise<void> {
+  private async authAndImport(
+    jobId: number,
+    batch: AccountSecrets[],
+    opts: JobOptions,
+    workspaceId: string | undefined,
+  ): Promise<void> {
     for (const s of batch) {
       this.repo.incAttempts(s.id)
       this.setState(jobId, s, 'authorizing', null)
     }
     const byEmail = new Map(batch.map((s) => [s.email.toLowerCase(), s]))
-    this.log(jobId, `开始授权一批 ${batch.length} 个账号`)
+    const pinned = workspaceId !== undefined && workspaceId !== opts.workspaceId
+    this.log(jobId, `开始授权一批 ${batch.length} 个账号${pinned ? `（固定工作空间 ${workspaceId}）` : ''}`)
     const secrets = batch.flatMap((s) => [s.password, s.mfaSecret])
     let results
     try {
@@ -116,7 +131,7 @@ export class JobRunner extends EventEmitter {
         batch.map((s) => ({ email: s.email, password: s.password, mfaSecret: s.mfaSecret })),
         {
           retryCount: opts.retryCount,
-          workspaceId: opts.workspaceId,
+          workspaceId,
           timeoutMs: this.cfg.batchTimeoutMs,
           onProgress: (email, message) => {
             const s = byEmail.get(email.toLowerCase())
@@ -139,7 +154,8 @@ export class JobRunner extends EventEmitter {
         if (this.stopRequested) continue
         await this.importOne(jobId, s, r.refreshToken)
       } else {
-        this.fail(jobId, s, 'auth_failed', r?.errorMessage ?? '授权失败')
+        const why = r?.errorMessage ?? '授权失败'
+        this.fail(jobId, s, 'auth_failed', pinned ? `${why}（已固定工作空间 ${workspaceId}）` : why)
       }
     }
   }
@@ -148,7 +164,7 @@ export class JobRunner extends EventEmitter {
     // 上次结果未知：先核对 cpr 账号目录，已存在则不重复导入
     if (s.status === 'import_unknown') {
       const found = await this.lookup(s.email)
-      if (found) return this.succeed(jobId, s, found)
+      if (found) return await this.succeed(jobId, s, found)
     }
     let target
     try {
@@ -159,10 +175,10 @@ export class JobRunner extends EventEmitter {
     this.log(jobId, `${s.email} 导入配置：${target.description}`)
     this.setState(jobId, s, 'importing', null)
     const outcome = await this.cpr.importRefreshToken(rt, target.extras)
-    if (outcome.kind === 'ok') return this.succeed(jobId, s, outcome.accountIds[0] ?? null)
+    if (outcome.kind === 'ok') return await this.succeed(jobId, s, outcome.accountIds[0] ?? null)
     if (outcome.kind === 'rejected') return this.fail(jobId, s, 'import_failed', outcome.message)
     const found = await this.lookup(s.email)
-    if (found) return this.succeed(jobId, s, found)
+    if (found) return await this.succeed(jobId, s, found)
     this.fail(jobId, s, 'import_unknown', `${outcome.message}（cpr 目录中未找到该账号，可重试）`)
   }
 
@@ -174,12 +190,35 @@ export class JobRunner extends EventEmitter {
     }
   }
 
-  private succeed(jobId: number, s: AccountSecrets, cprAccountId: string | null): void {
+  private async succeed(jobId: number, s: AccountSecrets, cprAccountId: string | null): Promise<void> {
     this.repo.markImported(s.id, cprAccountId)
     this.repo.setJobItem(jobId, s.id, 'imported', null)
+    await this.postImportCheck(jobId, s, cprAccountId)
     this.emit('event', {
       type: 'item', jobId, accountId: s.id, email: s.email, status: 'imported', message: null,
     } satisfies JobEvent)
+  }
+
+  /**
+   * 导入成功后核对 cpr：记录上游工作空间 ID；同邮箱出现多个账号时写入提醒。
+   * 核对失败不影响导入结果。
+   */
+  private async postImportCheck(jobId: number, s: AccountSecrets, cprAccountId: string | null): Promise<void> {
+    try {
+      const page = await this.cpr.listAccounts({ search: s.email, pageSize: 50 })
+      const same = page.items.filter((i) => i.email?.toLowerCase() === s.email.toLowerCase())
+      const own = same.find((i) => i.id === cprAccountId) ?? (same.length === 1 ? same[0] : undefined)
+      if (own?.upstreamAccountId) this.repo.setUpstream(s.id, own.upstreamAccountId)
+      if (same.length > 1) {
+        const warning = `cpr 中该邮箱有 ${same.length} 个账号（上游工作空间不同），请检查是否重复`
+        this.repo.setWarning(s.id, warning)
+        this.log(jobId, `${s.email}：${warning}`)
+      } else {
+        this.repo.setWarning(s.id, null)
+      }
+    } catch {
+      // 核对只是附加检查，cpr 暂时查不到时跳过
+    }
   }
 
   private fail(jobId: number, s: AccountSecrets, status: AccountStatus, message: string): void {

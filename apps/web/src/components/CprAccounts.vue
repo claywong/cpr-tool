@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, type CprAccount, type PageMeta } from '../api/client'
-import { confirmRunSettings } from '../stores/importSettings'
+import { formatCst } from '../lib-time'
+import { confirmRunSettings, reasonLabel } from '../stores/importSettings'
 
 const props = defineProps<{ refreshKey: number; locked: boolean }>()
 const emit = defineEmits<{ changed: [] }>()
@@ -66,10 +67,14 @@ onMounted(load)
           <td>{{ a.email ?? '—' }}</td>
           <td>{{ a.name }}</td>
           <td>{{ a.planType }}</td>
-          <td><span class="badge" :class="{ imported: a.status === 'normal' }">{{ a.status }}</span><div v-if="a.errorMessage" class="err">{{ a.errorMessage }}</div></td>
+          <td>
+            <span class="badge" :class="{ imported: a.status === 'normal', auth_failed: a.status === 'error' }">{{ a.status }}</span>
+            <div v-if="a.errorReason" class="err" :title="a.errorReason"><strong>{{ reasonLabel(a.errorReason) }}</strong></div>
+            <div v-if="a.errorMessage" class="err">{{ a.errorMessage }}</div>
+          </td>
           <td>{{ a.enabled ? '是' : '否' }}</td>
           <td>{{ a.hasRefreshToken ? '有' : '无' }}</td>
-          <td class="muted">{{ a.addedAt }}</td>
+          <td class="muted">{{ formatCst(a.addedAt) }}</td>
           <td>
             <button v-if="a.localAccountId !== null" :disabled="locked" :title="locked ? '任务运行中' : `本地账号状态：${a.localStatus}`" @click="reimport(a)">导入</button>
             <span v-else class="muted">—</span>
