@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { CprClient } from '../clients/cpr-client'
 import { ACCOUNT_STATUSES, type AccountStatus, type Repository } from '../db/repository'
 import { parseAccountLines } from '../lib/parse-accounts'
+import { SettingsError, type ImportSettingsService } from '../services/import-settings'
 import { JobAlreadyRunningError, NothingToRunError, type JobEvent, type JobRunner } from '../services/job-runner'
 
 /**
@@ -12,6 +13,7 @@ export interface ApiDeps {
   repo: Repository
   cpr: CprClient
   runner: JobRunner
+  importSettings: ImportSettingsService
 }
 
 const ok = (data: unknown) => ({ code: 200, message: 'OK', data })
@@ -22,7 +24,7 @@ function fail(reply: FastifyReply, status: number, message: string) {
 
 const isStatus = (v: unknown): v is AccountStatus => ACCOUNT_STATUSES.includes(v as AccountStatus)
 
-export function registerApi(app: FastifyInstance, { repo, cpr, runner }: ApiDeps): void {
+export function registerApi(app: FastifyInstance, { repo, cpr, runner, importSettings }: ApiDeps): void {
   app.get('/api/health', async () => {
     const ping = await cpr.ping()
     return ok({ version: '0.1.0', cpr: ping, counts: repo.counts(), runningJobId: runner.currentJobId() })
@@ -38,6 +40,48 @@ export function registerApi(app: FastifyInstance, { repo, cpr, runner }: ApiDeps
       pageSize: q.pageSize ? Number(q.pageSize) : undefined,
     })
     return ok({ ...result, counts: repo.counts() })
+  })
+
+  app.get('/api/cpr/accounts', async (req, reply) => {
+    const q = req.query as { search?: string; page?: string; pageSize?: string }
+    try {
+      const page = await cpr.listAccounts({
+        search: q.search,
+        page: q.page ? Number(q.page) : undefined,
+        pageSize: q.pageSize ? Number(q.pageSize) : undefined,
+      })
+      // 邮箱能对上本地账号的，附上本地账号 ID 与状态，前端据此显示「导入」按钮
+      const local = repo.findByEmails(page.items.flatMap((i) => (i.email ? [i.email] : [])))
+      const items = page.items.map((i) => {
+        const hit = i.email ? local.get(i.email.toLowerCase()) : undefined
+        return { ...i, localAccountId: hit?.id ?? null, localStatus: hit?.status ?? null }
+      })
+      return ok({ ...page, items })
+    } catch (e) {
+      return fail(reply, 502, e instanceof Error ? e.message : '查询 cpr 失败')
+    }
+  })
+
+  app.get('/api/settings', async () => ok(importSettings.get()))
+
+  app.put('/api/settings', async (req, reply) => {
+    if (runner.currentJobId() !== null) return fail(reply, 409, '任务运行中，暂不能修改导入配置')
+    try {
+      return ok(await importSettings.save(req.body))
+    } catch (e) {
+      if (e instanceof SettingsError) return fail(reply, 400, e.message)
+      return fail(reply, 502, e instanceof Error ? e.message : '保存失败')
+    }
+  })
+
+  /** 可选的分组与代理（来自 cpr，只读）。 */
+  app.get('/api/cpr/options', async (_req, reply) => {
+    try {
+      const [groups, proxies] = await Promise.all([cpr.listGroups(), cpr.listProxies()])
+      return ok({ groups, proxies })
+    } catch (e) {
+      return fail(reply, 502, e instanceof Error ? e.message : '查询 cpr 失败')
+    }
   })
 
   app.post('/api/accounts/import-text', async (req, reply) => {

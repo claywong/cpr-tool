@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { loadConfig, ConfigError } from '../src/config'
 import { FieldCrypto } from '../src/db/crypto'
-import { maskEmail, scrub } from '../src/lib/mask'
+import { scrub } from '../src/lib/mask'
 import { parseAccountLines } from '../src/lib/parse-accounts'
 
 describe('parseAccountLines', () => {
@@ -34,8 +34,7 @@ describe('FieldCrypto', () => {
   })
 })
 
-describe('mask', () => {
-  it('邮箱脱敏', () => expect(maskEmail('orta@gmail.com')).toBe('o***@gmail.com'))
+describe('scrub', () => {
   it('scrub 清除 RT、JWT 与给定机密', () => {
     const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij'
     const out = scrub(`bad rt_abcdefghijklmnop and ${jwt} pw=hunter22`, ['hunter22'])

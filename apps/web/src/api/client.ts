@@ -20,6 +20,35 @@ export interface Health {
   runningJobId: number | null
 }
 
+export interface CprAccount {
+  id: string
+  email: string | null
+  name: string
+  status: string
+  errorMessage: string | null
+  planType: string
+  enabled: boolean
+  hasRefreshToken: boolean
+  addedAt: string
+  /** 邮箱能对上本地账号时才有值 */
+  localAccountId: number | null
+  localStatus: AccountStatus | null
+}
+
+export interface PageMeta { page: number; pageSize: number; total: number; totalPages: number }
+
+export type ProxyMode = 'none' | 'fixed' | 'rotate' | 'least_used'
+export interface ImportSettings {
+  groupIds: string[]
+  enabled: boolean
+  weight: number
+  concurrencyLimit: number | null
+  proxyMode: ProxyMode
+  proxyIds: string[]
+}
+export interface CprGroup { id: string; name: string; enabled: boolean; color: string }
+export interface CprProxy { id: string; name: string; endpoint: string; enabled: boolean; accountCount: number }
+
 export interface JobItem { accountId: number; email: string; status: AccountStatus; message: string | null }
 export interface Job { id: number; status: 'running' | 'finished' | 'stopped'; total: number; items: JobItem[] }
 
@@ -49,6 +78,14 @@ export const api = {
     Object.entries(q).forEach(([k, v]) => v !== undefined && v !== '' && p.set(k, String(v)))
     return request<{ items: Account[]; total: number; counts: Record<string, number> }>(`/api/accounts?${p}`)
   },
+  cprAccounts: (q: { search?: string; page?: number; pageSize?: number }) => {
+    const p = new URLSearchParams()
+    Object.entries(q).forEach(([k, v]) => v !== undefined && v !== '' && p.set(k, String(v)))
+    return request<{ items: CprAccount[]; page: PageMeta }>(`/api/cpr/accounts?${p}`)
+  },
+  getSettings: () => request<ImportSettings>('/api/settings'),
+  saveSettings: (s: ImportSettings) => request<ImportSettings>('/api/settings', { method: 'PUT', body: JSON.stringify(s) }),
+  cprOptions: () => request<{ groups: CprGroup[]; proxies: CprProxy[] }>('/api/cpr/options'),
   importText: (text: string) =>
     request<{ added: number; skipped: { line: number; reason: string }[] }>('/api/accounts/import-text', {
       method: 'POST', body: JSON.stringify({ text }),

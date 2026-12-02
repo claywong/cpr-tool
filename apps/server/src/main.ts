@@ -21,6 +21,12 @@ async function main(): Promise<void> {
     config,
     authSite: new PlaywrightAuthSiteClient(config.authSiteUrl, config.headless),
   })
+  // 优雅退出：关闭数据库使 WAL 检查点落盘，避免丢失最近写入。
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.once(signal, () => {
+      void app.close().finally(() => process.exit(0))
+    })
+  }
   await app.listen({ host: config.host, port: config.port })
 }
 

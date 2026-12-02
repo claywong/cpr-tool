@@ -1,14 +1,7 @@
 /**
- * 脱敏工具。日志、SSE、API 响应不得出现密码、MFA 密钥、RT。
+ * 清除工具。日志、SSE、API 响应不得出现密码、MFA 密钥、RT（邮箱不属于机密，原样显示）。
  * @author wangzhong
  */
-
-/** 邮箱脱敏：保留首字符和域名，例如 `o***@gmail.com`。 */
-export function maskEmail(email: string): string {
-  const at = email.indexOf('@')
-  if (at <= 0) return '***'
-  return `${email[0]}***${email.slice(at)}`
-}
 
 const RT_PATTERN = /rt_[A-Za-z0-9._~+/=-]{8,}/g
 const JWT_PATTERN = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g

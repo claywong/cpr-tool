@@ -40,4 +40,13 @@ describe('CprClient（对 cpr 桩）', () => {
     const c = new CprClient('http://127.0.0.1:1', 'KEY', { retries: 0, timeoutMs: 2000 })
     expect((await c.importRefreshToken('rt_fake_x_0123456789')).kind).toBe('unknown')
   })
+
+  it('listAccounts 返回 cpr 中的账号并补全缺省字段', async () => {
+    const c = new CprClient(cpr.url, 'KEY')
+    await c.importRefreshToken('rt_fake_alice_0123456789')
+    const page = await c.listAccounts({ page: 1, pageSize: 50 })
+    expect(page.items).toHaveLength(1)
+    expect(page.items[0]).toMatchObject({ id: 'acct_1', email: 'alice@example.com', hasRefreshToken: false })
+    expect(page.page.total).toBe(1)
+  })
 })

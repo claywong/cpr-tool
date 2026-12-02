@@ -1,0 +1,60 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { buildApp, type BuiltApp } from '../src/app'
+import type { AuthSiteClient } from '../src/clients/auth-site-client'
+import { CprClient } from '../src/clients/cpr-client'
+import type { AppConfig } from '../src/config'
+import { startFakeCpr, type FakeCpr } from './fake-cpr'
+
+/** 授权站桩：不启动浏览器，按邮箱返回固定 RT。 */
+const stubAuth: AuthSiteClient = {
+  authorizeBatch: async (accounts) =>
+    accounts.map((a) => ({ email: a.email, status: 'success' as const, refreshToken: `rt_fake_${a.email.split('@')[0]}_0123456789` })),
+}
+
+describe('API：cpr 账号与本地账号对照、重新导入', () => {
+  let cpr: FakeCpr
+  let built: BuiltApp
+  beforeEach(async () => {
+    cpr = await startFakeCpr('KEY')
+    const config: AppConfig = {
+      cprUrl: cpr.url, cprAdminKey: 'KEY', toolSecret: Buffer.alloc(32, 5), toolToken: null,
+      host: '127.0.0.1', port: 0, authSiteUrl: 'unused', batchSize: 10, batchTimeoutMs: 5000,
+      headless: true, dbPath: ':memory:', publicDir: '/nonexistent',
+    }
+    built = await buildApp({ config, authSite: stubAuth, cpr: new CprClient(cpr.url, 'KEY', { retries: 0 }) })
+  })
+  afterEach(async () => {
+    await built.app.close()
+    await cpr.close()
+  })
+
+  const json = async (method: 'GET' | 'POST', url: string, payload?: unknown) =>
+    (await built.app.inject({ method, url, payload: payload as object | undefined })).json()
+
+  it('cpr 账号邮箱匹配本地账号时返回 localAccountId，否则为 null', async () => {
+    // cpr 中已有 alice 与 bob；本地只有 alice
+    const c = new CprClient(cpr.url, 'KEY')
+    await c.importRefreshToken('rt_fake_alice_0123456789')
+    await c.importRefreshToken('rt_fake_bob_0123456789')
+    await json('POST', '/api/accounts/import-text', { text: 'Alice@example.com----pw----MFA' })
+
+    const res = await json('GET', '/api/cpr/accounts')
+    const byEmail = Object.fromEntries(res.data.items.map((i: { email: string }) => [i.email, i]))
+    expect(byEmail['alice@example.com']).toMatchObject({ localAccountId: 1, localStatus: 'pending' })
+    expect(byEmail['bob@example.com']).toMatchObject({ localAccountId: null, localStatus: null })
+  })
+
+  it('对已导入的本地账号再次运行：重新授权并导入，cpr 请求再次发出', async () => {
+    await json('POST', '/api/accounts/import-text', { text: 'alice@example.com----pw----MFA' })
+    await json('POST', '/api/jobs', {})
+    await built.runner.whenIdle()
+    expect((await json('GET', '/api/accounts')).data.items[0].status).toBe('imported')
+
+    // 按钮对应的请求：只针对这一个账号
+    const started = await json('POST', '/api/jobs', { accountIds: [1] })
+    expect(started.code).toBe(200)
+    await built.runner.whenIdle()
+    expect(cpr.imports).toHaveLength(2)
+    expect((await json('GET', '/api/accounts')).data.items[0]).toMatchObject({ status: 'imported', attempts: 2 })
+  })
+})

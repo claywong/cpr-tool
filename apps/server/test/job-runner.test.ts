@@ -3,6 +3,7 @@ import { PlaywrightAuthSiteClient } from '../src/clients/auth-site-client'
 import { CprClient } from '../src/clients/cpr-client'
 import { FieldCrypto } from '../src/db/crypto'
 import { Repository } from '../src/db/repository'
+import { ImportSettingsService } from '../src/services/import-settings'
 import { JobAlreadyRunningError, JobRunner, NothingToRunError, type JobEvent } from '../src/services/job-runner'
 import { startFakeAuthSite, type FakeSite } from './fake-auth-site'
 import { startFakeCpr, type FakeCpr } from './fake-cpr'
@@ -12,17 +13,21 @@ describe('JobRunner 端到端（授权站桩 + cpr 桩 + 真实 Chromium）', ()
   let cpr: FakeCpr
   let repo: Repository
   let runner: JobRunner
+  let settings: ImportSettingsService
   let events: JobEvent[]
 
   beforeEach(async () => {
     site = await startFakeAuthSite()
     cpr = await startFakeCpr('KEY')
     repo = new Repository(':memory:', new FieldCrypto(Buffer.alloc(32, 9)))
+    const cprClient = new CprClient(cpr.url, 'KEY', { retries: 0, backoffMs: 1 })
+    settings = new ImportSettingsService(repo, cprClient)
     runner = new JobRunner(
       repo,
-      new CprClient(cpr.url, 'KEY', { retries: 0, backoffMs: 1 }),
+      cprClient,
       new PlaywrightAuthSiteClient(site.url, true),
       { batchSize: 2, batchTimeoutMs: 30_000 },
+      settings,
     )
     events = []
     runner.on('event', (e: JobEvent) => events.push(e))
@@ -90,6 +95,57 @@ describe('JobRunner 端到端（授权站桩 + cpr 桩 + 真实 Chromium）', ()
     runner.start({})
     await runner.whenIdle()
     expect(statusOf('alice@example.com').status).toBe('imported')
+  })
+
+  it('默认配置不传 settings 与 outboundProxyId', async () => {
+    add('alice@example.com')
+    runner.start({})
+    await runner.whenIdle()
+    expect(cpr.importBodies[0]).not.toHaveProperty('settings')
+    expect(cpr.importBodies[0]).not.toHaveProperty('outboundProxyId')
+  })
+
+  it('配置分组与最少使用代理：请求带上 settings 和绑定账号数最少的启用代理', async () => {
+    const logs: string[] = []
+    runner.on('event', (e: JobEvent) => e.type === 'log' && logs.push(e.message))
+    await settings.save({ groupIds: ['grp_ok'], weight: 5, proxyMode: 'least_used' })
+    add('alice@example.com', 'carol@example.com')
+    runner.start({})
+    await runner.whenIdle()
+    expect(logs.join('\n')).toContain('b（10.0.0.2:8002，最少使用')
+    expect(cpr.importBodies[0]).toMatchObject({
+      settings: { enabled: true, concurrencyLimit: null, weight: 5, groupIds: ['grp_ok'] },
+      outboundProxyId: 'proxy_b', // b 绑定 1 个，少于 a 的 3 个；c 已停用
+    })
+    // 第二个账号时 b 已有 2 个，仍少于 a 的 3 个
+    expect(cpr.importBodies[1]).toMatchObject({ outboundProxyId: 'proxy_b' })
+  })
+
+  it('轮换模式在所选代理间按顺序循环，并跨运行保持游标', async () => {
+    await settings.save({ proxyMode: 'rotate', proxyIds: ['proxy_a', 'proxy_b'] })
+    add('alice@example.com', 'carol@example.com')
+    runner.start({})
+    await runner.whenIdle()
+    add('dave@example.com')
+    runner.start({})
+    await runner.whenIdle()
+    expect(cpr.importBodies.map((b) => b.outboundProxyId)).toEqual(['proxy_a', 'proxy_b', 'proxy_a'])
+  })
+
+  it('固定代理模式；没有可用代理时导入失败并给出原因', async () => {
+    await settings.save({ proxyMode: 'fixed', proxyIds: ['proxy_a'] })
+    add('alice@example.com')
+    runner.start({})
+    await runner.whenIdle()
+    expect(cpr.importBodies[0]).toMatchObject({ outboundProxyId: 'proxy_a' })
+
+    cpr.proxies.forEach((p) => (p.enabled = false))
+    await settings.save({ proxyMode: 'least_used' })
+    add('carol@example.com')
+    runner.start({})
+    await runner.whenIdle()
+    expect(statusOf('carol@example.com')).toMatchObject({ status: 'import_failed' })
+    expect(statusOf('carol@example.com').error).toContain('没有可用的启用代理')
   })
 
   it('同一时刻只允许一个任务；没有可运行账号时报错', async () => {

@@ -8,6 +8,7 @@ import type { AppConfig } from './config'
 import { FieldCrypto } from './db/crypto'
 import { Repository } from './db/repository'
 import { registerApi } from './routes/api'
+import { ImportSettingsService } from './services/import-settings'
 import { JobRunner } from './services/job-runner'
 
 /**
@@ -37,10 +38,14 @@ export async function buildApp({ config, authSite, cpr }: BuildOptions): Promise
   const repo = new Repository(config.dbPath, new FieldCrypto(config.toolSecret))
   repo.recoverInterrupted()
   const cprClient = cpr ?? new CprClient(config.cprUrl, config.cprAdminKey)
-  const runner = new JobRunner(repo, cprClient, authSite, {
-    batchSize: config.batchSize,
-    batchTimeoutMs: config.batchTimeoutMs,
-  })
+  const importSettings = new ImportSettingsService(repo, cprClient)
+  const runner = new JobRunner(
+    repo,
+    cprClient,
+    authSite,
+    { batchSize: config.batchSize, batchTimeoutMs: config.batchTimeoutMs },
+    importSettings,
+  )
 
   // D10：设置 TOOL_TOKEN 后，所有 /api/* 要求 Bearer 令牌（SSE 可用 ?token=）。
   if (config.toolToken) {
@@ -56,7 +61,7 @@ export async function buildApp({ config, authSite, cpr }: BuildOptions): Promise
     })
   }
 
-  registerApi(app, { repo, cpr: cprClient, runner })
+  registerApi(app, { repo, cpr: cprClient, runner, importSettings })
 
   if (existsSync(config.publicDir)) {
     await app.register(fastifyStatic, { root: config.publicDir })

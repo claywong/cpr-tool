@@ -184,7 +184,17 @@ Content-Type: application/json
 | `code=50202` 或网络超时 | 状态置 `import_unknown`，调用 `findAccountByEmail` 核对 |
 | HTTP 5xx / 429 | 指数退避重试，最多 3 次；仍失败则置 `import_failed` |
 
-`settings`（分组、权重、并发）第一版不传，使用 cpr 默认值。
+导入配置（界面「导入配置」，存 SQLite `settings` 表，`GET/PUT /api/settings`）决定请求中的附加字段：
+
+| 配置 | 请求字段 | 说明 |
+|---|---|---|
+| 分组 + 启用 + 权重 + 并发 | `settings:{enabled,concurrencyLimit,weight,groupIds}` | 未选分组时不传 `settings`（cpr 要求这四项同时提交）；默认 `enabled=true`、`weight=1`、并发继承 |
+| 出口代理 `none` | 不传 `outboundProxyId` | 默认 |
+| `fixed` | `outboundProxyId=<所选>` | 固定一个 |
+| `rotate` | 按顺序循环 | 游标存库，跨运行延续；未选则用全部启用代理 |
+| `least_used` | 每次选启用且 `accountCount` 最少的代理 | 每个账号导入前实时查询 cpr |
+
+保存配置前向 cpr 核对分组和代理是否存在（`GET /api/admin/account-groups/options`、`GET /api/admin/proxies`）。选项来自 `GET /api/cpr/options`。
 
 ### 7.3 一次运行（`JobRunner`）
 
@@ -212,7 +222,7 @@ Content-Type: application/json
 
 ## 9. 安全要求
 
-1. 日志、SSE、API 响应不得包含密码、MFA 密钥、RT、`cpr_adminkey`。日志对邮箱做保留首字符的脱敏（`o***@gmail.com`）。
+1. 日志、SSE、API 响应不得包含密码、MFA 密钥、RT、`cpr_adminkey`。邮箱不属于机密，日志和界面原样显示（用户明确要求不做 `*` 脱敏）。
 2. 失败信息先过滤再入库：站点 `errorMessage` 中如含 RT 形态字符串（`rt_` 开头），替换为 `***`。
 3. Playwright 的 trace、截图、视频默认关闭。调试时开启，输出目录加入 `.gitignore`，并提示用户其中含密码。
 4. 测试夹具只用占位账号，不得使用真实账号。
@@ -250,14 +260,14 @@ cpr-tool/
 单页，三个区块：
 
 1. **导入区**：文本框粘贴账号；提交后显示新增数与被跳过的行及原因。
-2. **账号表**：邮箱（脱敏可切换）、状态徽标、最近错误、操作（重试、删除）；按状态过滤。
+2. **账号表**：分页（每页 50）、按状态过滤、按邮箱搜索；另有「cpr 中的全部账号」标签页，只读列出 cpr 里的所有账号（`GET /api/cpr/accounts`）；邮箱能对上本地账号的行带 `localAccountId`，显示「导入」按钮，点击后对该本地账号重新授权并导入（`POST /api/jobs {accountIds:[id]}`），cpr 按上游身份更新同一账号。每行显示完整邮箱、状态徽标、最近错误和操作（重试、删除）。
 3. **运行区**：「开始运行」按钮、重试次数输入、实时进度条与日志（SSE）；顶部显示 cpr 连通状态。
 
 ## 12. 测试方案
 
 | 层 | 内容 | 方式 |
 |---|---|---|
-| 单元 | `parseAccountLines`、加解密、脱敏、状态机转换 | Vitest |
+| 单元 | `parseAccountLines`、加解密、机密清除、状态机转换 | Vitest |
 | 单元 | `CprClient` 对各类响应的处理 | Vitest + mock `fetch` |
 | 集成 | `AuthSiteClient` 对 `/api/submissions/*` 响应的解析 | 本地桩服务模拟授权站页面和接口 |
 | 集成 | 导入 → cpr | 对本地启动的 `../codex-proxy-rs` 测试实例；不得对生产 cpr 跑 |

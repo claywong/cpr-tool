@@ -2,7 +2,8 @@ import { EventEmitter } from 'node:events'
 import type { AuthSiteClient } from '../clients/auth-site-client'
 import type { CprClient } from '../clients/cpr-client'
 import type { AccountSecrets, AccountStatus, Repository } from '../db/repository'
-import { maskEmail, scrub } from '../lib/mask'
+import { scrub } from '../lib/mask'
+import type { ImportSettingsService } from './import-settings'
 
 /**
  * 一次运行的编排：分批授权 → 取得 RT → 导入 cpr → 更新状态 → 推送事件。
@@ -39,6 +40,7 @@ export class JobRunner extends EventEmitter {
     private readonly cpr: CprClient,
     private readonly auth: AuthSiteClient,
     private readonly cfg: RunnerConfig,
+    private readonly importSettings: ImportSettingsService,
   ) {
     super()
   }
@@ -118,7 +120,7 @@ export class JobRunner extends EventEmitter {
           timeoutMs: this.cfg.batchTimeoutMs,
           onProgress: (email, message) => {
             const s = byEmail.get(email.toLowerCase())
-            if (s) this.log(jobId, `${maskEmail(s.email)}：${message}`)
+            if (s) this.log(jobId, `${s.email}：${message}`)
           },
         },
       )
@@ -148,8 +150,15 @@ export class JobRunner extends EventEmitter {
       const found = await this.lookup(s.email)
       if (found) return this.succeed(jobId, s, found)
     }
+    let target
+    try {
+      target = await this.importSettings.resolve()
+    } catch (e) {
+      return this.fail(jobId, s, 'import_failed', e instanceof Error ? e.message : '导入配置不可用')
+    }
+    this.log(jobId, `${s.email} 导入配置：${target.description}`)
     this.setState(jobId, s, 'importing', null)
-    const outcome = await this.cpr.importRefreshToken(rt)
+    const outcome = await this.cpr.importRefreshToken(rt, target.extras)
     if (outcome.kind === 'ok') return this.succeed(jobId, s, outcome.accountIds[0] ?? null)
     if (outcome.kind === 'rejected') return this.fail(jobId, s, 'import_failed', outcome.message)
     const found = await this.lookup(s.email)

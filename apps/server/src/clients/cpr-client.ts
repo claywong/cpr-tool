@@ -23,6 +23,45 @@ interface Envelope {
   data?: unknown
 }
 
+export interface CprAccount {
+  id: string
+  email: string | null
+  name: string
+  status: string
+  errorMessage: string | null
+  planType: string
+  enabled: boolean
+  hasRefreshToken: boolean
+  addedAt: string
+}
+
+export interface CprAccountPage {
+  items: CprAccount[]
+  page: { page: number; pageSize: number; total: number; totalPages: number }
+}
+
+export interface CprGroup {
+  id: string
+  name: string
+  enabled: boolean
+  color: string
+}
+
+export interface CprProxy {
+  id: string
+  name: string
+  /** 形如 scheme://ip:port；cpr 不在其中返回账号密码 */
+  endpoint: string
+  enabled: boolean
+  accountCount: number
+}
+
+/** 导入时附带的 cpr 账号设置（分组、权重、并发、启用）与出口代理。 */
+export interface ImportExtras {
+  settings?: { enabled: boolean; concurrencyLimit: number | null; weight: number; groupIds: string[] }
+  outboundProxyId?: string
+}
+
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
 export class CprClient {
@@ -70,8 +109,13 @@ export class CprClient {
    * - 50202、网络错误、超时：unknown，由调用方先核对账号目录。
    * - 其他 4xx：rejected。
    */
-  async importRefreshToken(rt: string): Promise<ImportOutcome> {
-    const payload = JSON.stringify({ provider: 'openai', data: { accounts: [{ refreshToken: rt }] } })
+  async importRefreshToken(rt: string, extras: ImportExtras = {}): Promise<ImportOutcome> {
+    const payload = JSON.stringify({
+      provider: 'openai',
+      data: { accounts: [{ refreshToken: rt }] },
+      ...(extras.settings ? { settings: extras.settings } : {}),
+      ...(extras.outboundProxyId ? { outboundProxyId: extras.outboundProxyId } : {}),
+    })
     let lastMessage = ''
     for (let attempt = 0; attempt <= this.retries; attempt += 1) {
       if (attempt > 0) await sleep(this.backoffMs * 2 ** (attempt - 1))
@@ -96,6 +140,61 @@ export class CprClient {
       return { kind: 'rejected', message }
     }
     return { kind: 'rejected', message: lastMessage || 'cpr 暂不可用' }
+  }
+
+  /** 分页列出 cpr 中的全部账号（只读，不含凭据）。 */
+  async listAccounts(opts: { page?: number; pageSize?: number; search?: string }): Promise<CprAccountPage> {
+    const q = new URLSearchParams({ page: String(opts.page ?? 1), pageSize: String(opts.pageSize ?? 50) })
+    if (opts.search) q.set('search', opts.search)
+    const { status, body } = await this.call(`/api/admin/accounts?${q}`)
+    if (status !== 200) throw new Error(`查询 cpr 账号失败：HTTP ${status} ${scrub(body.message ?? '')}`)
+    const data = (body.data ?? {}) as { items?: Record<string, unknown>[]; page?: CprAccountPage['page'] }
+    const items = (data.items ?? []).map((i) => ({
+      id: String(i.id),
+      email: (i.email as string | null) ?? null,
+      name: String(i.name ?? ''),
+      status: String(i.status ?? ''),
+      errorMessage: (i.errorMessage as string | null) ?? null,
+      planType: String(i.planTypeDisplay ?? ''),
+      enabled: Boolean(i.enabled),
+      hasRefreshToken: Boolean(i.hasRefreshToken),
+      addedAt: String(i.addedAt ?? ''),
+    }))
+    return { items, page: data.page ?? { page: 1, pageSize: items.length, total: items.length, totalPages: 1 } }
+  }
+
+  /** 列出 cpr 的账号分组（只读）。 */
+  async listGroups(): Promise<CprGroup[]> {
+    const { status, body } = await this.call('/api/admin/account-groups/options')
+    if (status !== 200) throw new Error(`查询 cpr 分组失败：HTTP ${status} ${scrub(body.message ?? '')}`)
+    const items = ((body.data ?? {}) as { items?: Record<string, unknown>[] }).items ?? []
+    return items.map((i) => ({
+      id: String(i.id),
+      name: String(i.name ?? ''),
+      enabled: Boolean(i.enabled),
+      color: String(i.color ?? ''),
+    }))
+  }
+
+  /** 列出 cpr 的全部出口代理（自动翻页，只读；含 endpoint，不含代理账号密码）。 */
+  async listProxies(): Promise<CprProxy[]> {
+    const out: CprProxy[] = []
+    for (let page = 1; page <= 50; page += 1) {
+      const { status, body } = await this.call(`/api/admin/proxies?page=${page}&pageSize=200`)
+      if (status !== 200) throw new Error(`查询 cpr 代理失败：HTTP ${status} ${scrub(body.message ?? '')}`)
+      const data = (body.data ?? {}) as { items?: Record<string, unknown>[]; page?: { totalPages?: number } }
+      for (const i of data.items ?? []) {
+        out.push({
+          id: String(i.id),
+          name: String(i.name ?? ''),
+          endpoint: String(i.endpoint ?? ''),
+          enabled: Boolean(i.enabled),
+          accountCount: Number(i.accountCount ?? 0),
+        })
+      }
+      if (page >= (data.page?.totalPages ?? 1)) break
+    }
+    return out
   }
 
   /** 按邮箱在 cpr 账号目录中查找；找到返回 cpr 账号 ID，否则 null。 */

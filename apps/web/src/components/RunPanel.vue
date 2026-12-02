@@ -33,7 +33,7 @@ function follow(id: number) {
     const d = JSON.parse((e as MessageEvent).data)
     const it = job.value?.items.find((i) => i.accountId === d.accountId)
     if (it) { it.status = d.status; it.message = d.message }
-    logs.value.push(`${d.email[0]}***${d.email.slice(d.email.indexOf('@'))} → ${d.status}${d.message ? `：${d.message}` : ''}`)
+    logs.value.push(`${d.email} → ${d.status}${d.message ? `：${d.message}` : ''}`)
     emit('changed')
   })
   source.addEventListener('log', (e) => logs.value.push(JSON.parse((e as MessageEvent).data).message))

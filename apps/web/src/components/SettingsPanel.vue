@@ -1,0 +1,148 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { api, type CprGroup, type CprProxy, type ImportSettings, type ProxyMode } from '../api/client'
+
+defineProps<{ locked: boolean }>()
+
+const settings = ref<ImportSettings | null>(null)
+const groups = ref<CprGroup[]>([])
+const proxies = ref<CprProxy[]>([])
+const filter = ref('')
+const message = ref('')
+const error = ref('')
+const loadError = ref('')
+const saving = ref(false)
+
+const MODES: { value: ProxyMode; label: string; hint: string }[] = [
+  { value: 'none', label: '不指定', hint: '使用 cpr 默认出口' },
+  { value: 'fixed', label: '固定一个', hint: '所有账号绑定同一个代理' },
+  { value: 'rotate', label: '轮换', hint: '在所选代理间按顺序循环；不选则在全部启用代理间轮换' },
+  { value: 'least_used', label: '最少使用', hint: '每次选启用且已绑定账号数最少的代理（从所选里选，不选则从全部启用代理里选）' },
+]
+
+const shownProxies = computed(() => {
+  const q = filter.value.trim().toLowerCase()
+  return proxies.value.filter((p) => !q || p.name.toLowerCase().includes(q) || p.endpoint.toLowerCase().includes(q) || p.id.includes(q))
+})
+const needPick = computed(() => settings.value?.proxyMode === 'fixed' || settings.value?.proxyMode === 'rotate' || settings.value?.proxyMode === 'least_used')
+
+async function load() {
+  loadError.value = ''
+  try {
+    const [s, o] = await Promise.all([api.getSettings(), api.cprOptions()])
+    settings.value = s
+    groups.value = o.groups
+    proxies.value = o.proxies
+  } catch (e) {
+    loadError.value = (e as Error).message
+    settings.value ??= await api.getSettings().catch(() => null)
+  }
+}
+
+function toggle(list: string[], id: string) {
+  const i = list.indexOf(id)
+  if (i >= 0) list.splice(i, 1)
+  else list.push(id)
+}
+
+function pickFixed(id: string) {
+  if (settings.value) settings.value.proxyIds = [id]
+}
+
+async function save() {
+  if (!settings.value) return
+  saving.value = true
+  message.value = ''
+  error.value = ''
+  try {
+    settings.value = await api.saveSettings(settings.value)
+    message.value = '已保存，下次导入起生效'
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    saving.value = false
+  }
+}
+
+const summary = computed(() => {
+  const s = settings.value
+  if (!s) return ''
+  const g = s.groupIds.length ? `分组 ${s.groupIds.length} 个` : '不分组'
+  const m = MODES.find((x) => x.value === s.proxyMode)?.label ?? ''
+  return `${g} · 代理：${m}${s.proxyIds.length && s.proxyMode !== 'none' ? `（${s.proxyIds.length} 个）` : ''}`
+})
+
+onMounted(load)
+</script>
+
+<template>
+  <details class="card">
+    <summary><strong>导入配置</strong> <span class="muted">{{ summary }}</span></summary>
+    <p v-if="loadError" class="err">加载 cpr 选项失败：{{ loadError }}</p>
+    <div v-if="settings" style="margin-top: 12px; display: grid; gap: 14px">
+      <div>
+        <h2>导入到哪些分组</h2>
+        <div class="row">
+          <label v-for="g in groups" :key="g.id">
+            <input type="checkbox" :checked="settings.groupIds.includes(g.id)" @change="toggle(settings.groupIds, g.id)" />
+            {{ g.name }}<span v-if="!g.enabled" class="muted">（已停用）</span>
+          </label>
+          <span v-if="!groups.length" class="muted">cpr 中没有分组</span>
+        </div>
+        <p class="muted">不选分组：新账号不分组，权重、并发、启用使用 cpr 默认值（下面三项不生效，因为 cpr 要求它们与分组一起提交）。</p>
+        <div class="row" :style="{ opacity: settings.groupIds.length ? 1 : 0.5 }">
+          <label><input v-model="settings.enabled" type="checkbox" :disabled="!settings.groupIds.length" /> 导入后启用</label>
+          <label>权重 <input v-model.number="settings.weight" type="number" min="1" max="100" style="width: 70px" :disabled="!settings.groupIds.length" /></label>
+          <label>
+            并发上限
+            <input
+              :value="settings.concurrencyLimit ?? ''" type="number" min="1" placeholder="继承" style="width: 80px"
+              :disabled="!settings.groupIds.length"
+              @input="settings.concurrencyLimit = ($event.target as HTMLInputElement).value ? Number(($event.target as HTMLInputElement).value) : null"
+            />
+          </label>
+        </div>
+      </div>
+
+      <div>
+        <h2>出口代理（IP）</h2>
+        <div class="row">
+          <label v-for="m in MODES" :key="m.value" :title="m.hint">
+            <input v-model="settings.proxyMode" type="radio" :value="m.value" /> {{ m.label }}
+          </label>
+        </div>
+        <p class="muted">{{ MODES.find((m) => m.value === settings!.proxyMode)?.hint }}</p>
+        <template v-if="needPick">
+          <div class="row" style="margin-bottom: 6px">
+            <input v-model="filter" placeholder="搜索名称或 IP" />
+            <span class="muted">已选 {{ settings.proxyIds.length }} / {{ proxies.length }}</span>
+            <button v-if="settings.proxyMode !== 'fixed'" @click="settings.proxyIds = shownProxies.filter((p) => p.enabled).map((p) => p.id)">选中当前列表的启用项</button>
+            <button v-if="settings.proxyMode !== 'fixed'" @click="settings.proxyIds = []">清空</button>
+          </div>
+          <div style="max-height: 220px; overflow: auto; border: 1px solid #c8ccd2; border-radius: 6px; padding: 6px">
+            <label v-for="p in shownProxies" :key="p.id" style="display: block; font-size: 13px">
+              <input
+                v-if="settings.proxyMode === 'fixed'" type="radio" name="fixedProxy"
+                :checked="settings.proxyIds[0] === p.id" @change="pickFixed(p.id)"
+              />
+              <input
+                v-else type="checkbox" :checked="settings.proxyIds.includes(p.id)"
+                @change="toggle(settings.proxyIds, p.id)"
+              />
+              {{ p.name }}
+              <code>{{ p.endpoint.replace(/^[a-z0-9+.-]+:\/\//i, '') }}</code>
+              <span class="muted">{{ p.endpoint.split('://')[0] }} ·已绑定 {{ p.accountCount }} 个账号{{ p.enabled ? '' : '，已停用' }}</span>
+            </label>
+          </div>
+        </template>
+      </div>
+
+      <div class="row">
+        <button class="primary" :disabled="saving || locked" @click="save">保存配置</button>
+        <span v-if="locked" class="muted">任务运行中，暂不能修改</span>
+        <span v-if="message" class="muted">{{ message }}</span>
+        <span v-if="error" class="err">{{ error }}</span>
+      </div>
+    </div>
+  </details>
+</template>

@@ -116,6 +116,10 @@ export class Repository {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         status TEXT NOT NULL,
@@ -200,6 +204,21 @@ export class Repository {
     return Object.fromEntries(rows.map((r) => [r.status, r.c]))
   }
 
+  /** 按邮箱（不区分大小写）批量查本地账号，用于和 cpr 账号对照。 */
+  findByEmails(emails: string[]): Map<string, { id: number; status: AccountStatus }> {
+    const out = new Map<string, { id: number; status: AccountStatus }>()
+    const lowered = [...new Set(emails.map((e) => e.toLowerCase()))]
+    if (lowered.length === 0) return out
+    const marks = lowered.map(() => '?').join(',')
+    const rows = this.db.prepare(`SELECT id, email, status FROM accounts WHERE email IN (${marks})`).all(...lowered) as {
+      id: number
+      email: string
+      status: AccountStatus
+    }[]
+    rows.forEach((r) => out.set(r.email, { id: r.id, status: r.status }))
+    return out
+  }
+
   getView(id: number): AccountView | null {
     const row = this.db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as AccountRow | undefined
     return row ? toView(row) : null
@@ -256,6 +275,19 @@ export class Repository {
 
   delete(id: number): boolean {
     return this.db.prepare('DELETE FROM accounts WHERE id=?').run(id).changes > 0
+  }
+
+  // ---------- settings ----------
+
+  getSetting<T>(key: string): T | null {
+    const r = this.db.prepare('SELECT value_json FROM settings WHERE key=?').get(key) as { value_json: string } | undefined
+    return r ? (JSON.parse(r.value_json) as T) : null
+  }
+
+  setSetting(key: string, value: unknown): void {
+    this.db
+      .prepare('INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json')
+      .run(key, JSON.stringify(value))
   }
 
   // ---------- jobs ----------

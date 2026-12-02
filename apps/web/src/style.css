@@ -26,3 +26,6 @@ th { background: #f0f2f5; }
 .dot.ok { background: #16a34a; } .dot.bad { background: #dc2626; }
 .err { color: #d1242f; font-size: 12px; max-width: 360px; }
 .log { margin-top: 8px; }
+summary { cursor: pointer; }
+code { font-size: 12px; background: rgba(127,127,127,.15); padding: 1px 5px; border-radius: 4px; margin: 0 4px; }
+td button { white-space: nowrap; }

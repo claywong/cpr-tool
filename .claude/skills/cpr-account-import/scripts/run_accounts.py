@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把账号文本导入 cpr-tool、启动一次运行并等待结束，输出脱敏的结果摘要。
+"""把账号文本导入 cpr-tool、启动一次运行并等待结束，输出结果摘要。
 
 用法：
   printf '%s\n' '邮箱----密码----MFA密钥' | python3 run_accounts.py          # 导入新账号并运行
@@ -42,10 +42,6 @@ def call(method, path, body=None):
         sys.exit(f"请求 {method} {path} 失败：HTTP {e.code} {msg}")
     except urllib.error.URLError as e:
         sys.exit(f"无法连接 cpr-tool（{BASE}）：{e.reason}。先在项目根目录执行 `pnpm start`。")
-
-
-def mask(email):
-    return f"{email[:1]}***{email[email.index('@'):]}" if "@" in email else "***"
 
 
 def show_status():
@@ -93,7 +89,7 @@ def main():
     print(f"任务 #{job} {j['status']}：")
     for it in j["items"]:
         msg = f" — {it['message']}" if it["message"] else ""
-        print(f"  {mask(it['email'])}: {it['status']}{msg}")
+        print(f"  {it['email']}: {it['status']}{msg}")
     failed = [i for i in j["items"] if i["status"] != "imported"]
     sys.exit(1 if failed else 0)
 
