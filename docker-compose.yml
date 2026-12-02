@@ -1,0 +1,12 @@
+services:
+  cpr-tool:
+    build: .
+    ports:
+      - "127.0.0.1:3210:3210"
+    env_file: .env
+    volumes:
+      - cpr-tool-data:/data
+    restart: unless-stopped
+
+volumes:
+  cpr-tool-data:

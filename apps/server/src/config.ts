@@ -1,0 +1,66 @@
+import { config as loadDotenv } from 'dotenv'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+/**
+ * 应用配置。
+ * @author wangzhong
+ */
+export interface AppConfig {
+  cprUrl: string
+  cprAdminKey: string
+  toolSecret: Buffer
+  toolToken: string | null
+  host: string
+  port: number
+  authSiteUrl: string
+  batchSize: number
+  batchTimeoutMs: number
+  headless: boolean
+  dbPath: string
+  publicDir: string
+}
+
+const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+
+export class ConfigError extends Error {}
+
+/** 从环境变量读取配置，缺少必填项时抛出 ConfigError。 */
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const missing: string[] = []
+  const need = (name: string): string => {
+    const value = env[name]?.trim()
+    if (!value) missing.push(name)
+    return value ?? ''
+  }
+  const cprUrl = need('cpr_url').replace(/\/+$/, '')
+  const cprAdminKey = need('cpr_adminkey')
+  const secretRaw = need('TOOL_SECRET')
+  if (missing.length > 0) {
+    throw new ConfigError(`缺少必填配置：${missing.join('、')}（请检查 .env）`)
+  }
+  const toolSecret = Buffer.from(secretRaw, 'base64')
+  if (toolSecret.length !== 32) {
+    throw new ConfigError('TOOL_SECRET 必须是 32 字节的 base64 字符串（可用 `openssl rand -base64 32` 生成）')
+  }
+  return {
+    cprUrl,
+    cprAdminKey,
+    toolSecret,
+    toolToken: env.TOOL_TOKEN?.trim() || null,
+    host: env.TOOL_HOST?.trim() || '127.0.0.1',
+    port: Number(env.TOOL_PORT ?? 3210),
+    authSiteUrl: env.AUTH_SITE_URL?.trim() || 'https://ooo.20240125.xyz/',
+    batchSize: Number(env.BATCH_SIZE ?? 10),
+    batchTimeoutMs: Number(env.BATCH_TIMEOUT_MS ?? 20 * 60 * 1000),
+    headless: (env.HEADLESS ?? 'true') !== 'false',
+    dbPath: env.DB_PATH?.trim() || resolve(rootDir, 'data/cpr-tool.db'),
+    publicDir: resolve(rootDir, 'apps/server/public'),
+  }
+}
+
+/** 加载项目根目录的 .env 后读取配置。 */
+export function loadConfigFromDotenv(): AppConfig {
+  loadDotenv({ path: resolve(rootDir, '.env'), quiet: true })
+  return loadConfig()
+}

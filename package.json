@@ -1,0 +1,14 @@
+{
+  "name": "cpr-tool",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev:server": "pnpm --filter @cpr-tool/server dev",
+    "dev:web": "pnpm --filter @cpr-tool/web dev",
+    "build": "pnpm --filter @cpr-tool/web build",
+    "start": "pnpm --filter @cpr-tool/server start",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "packageManager": "pnpm@12.11.2"
+}

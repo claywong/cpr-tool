@@ -1,0 +1,63 @@
+# cpr-tool
+
+批量管理 OpenAI 账号：用 Playwright 在授权站取得每个账号的 RT，再导入 cpr（codex-proxy-rs）。
+前后端一体化：一个 Node 进程同时提供 `/api/*` 和 Vue 前端页面。
+
+- 需求：[docs/requirements.md](docs/requirements.md)
+- 技术方案：[docs/tech-spec.md](docs/tech-spec.md)
+
+## 快速开始
+
+```bash
+pnpm install
+pnpm --filter @cpr-tool/server exec playwright install chromium   # 首次
+cp .env.example .env                                              # 然后填写
+pnpm build                                                        # 构建前端到 apps/server/public
+pnpm start                                                        # http://127.0.0.1:3210
+```
+
+`.env` 必填项：
+
+| 变量 | 说明 |
+|---|---|
+| `cpr_url` | cpr 服务地址 |
+| `cpr_adminkey` | cpr 管理密钥 |
+| `TOOL_SECRET` | 加密密钥，`openssl rand -base64 32` |
+
+可选项见 [.env.example](.env.example)。
+
+## 使用
+
+1. 在页面「导入账号」粘贴账号，每行 `邮箱----密码----MFA密钥`。
+2. 点「开始运行」。工具按批（默认 10 个）提交到授权站，取到 RT 后立即导入 cpr。
+3. 账号表显示每个账号的状态。失败的账号可以点「重试」。
+
+账号状态：`待授权 → 授权中 → 已授权 → 导入中 → 已导入`；失败为 `授权失败`、`导入失败`、`导入结果未知`。
+
+## Claude Code skill
+
+`.claude/skills/cpr-account-import/` 把本流程封装为项目 skill：在本项目里粘贴 `邮箱----密码----MFA密钥` 账号并说「导入到 cpr」，Claude 会按 skill 调用上面的服务完成授权与导入。
+
+## 开发
+
+```bash
+pnpm dev:server    # 后端（tsx watch）
+pnpm dev:web       # 前端（Vite，代理 /api 到 3210）
+pnpm test          # 单元 + 集成测试（含真实 Chromium 对授权站桩）
+pnpm typecheck
+```
+
+## Docker
+
+```bash
+docker compose up -d --build
+```
+
+数据保存在命名卷 `cpr-tool-data`。镜像不包含 `.env`，由 `env_file` 传入。
+
+## 安全说明
+
+- 账号密码、MFA 密钥用 AES-256-GCM 加密入库；RT 在导入 cpr 成功后立即删除。
+- 日志、API、SSE 不输出密码、MFA 密钥、RT。
+- 默认只监听 `127.0.0.1`。对外暴露前必须设置 `TOOL_TOKEN`。
+- 账号信息会发送到第三方授权站（需求本身决定），请确认信任该站点。

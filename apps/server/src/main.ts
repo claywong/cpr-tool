@@ -1,0 +1,27 @@
+import { PlaywrightAuthSiteClient } from './clients/auth-site-client'
+import { buildApp } from './app'
+import { ConfigError, loadConfigFromDotenv } from './config'
+
+/**
+ * 入口。缺少必填配置时打印原因并以非 0 退出。
+ * @author wangzhong
+ */
+async function main(): Promise<void> {
+  let config
+  try {
+    config = loadConfigFromDotenv()
+  } catch (e) {
+    if (e instanceof ConfigError) {
+      console.error(`配置错误：${e.message}`)
+      process.exit(1)
+    }
+    throw e
+  }
+  const { app } = await buildApp({
+    config,
+    authSite: new PlaywrightAuthSiteClient(config.authSiteUrl, config.headless),
+  })
+  await app.listen({ host: config.host, port: config.port })
+}
+
+void main()
