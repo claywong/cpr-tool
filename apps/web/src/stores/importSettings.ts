@@ -1,0 +1,30 @@
+import { reactive } from 'vue'
+import type { ImportSettings } from '../api/client'
+
+/**
+ * 导入配置的前端共享状态：已保存的版本，以及编辑中的版本是否有未保存修改。
+ * 运行按钮用它提醒用户「运行用的是已保存的配置，不是屏幕上改到一半的内容」。
+ */
+export const importSettingsState = reactive({
+  saved: null as ImportSettings | null,
+  dirty: false,
+})
+
+const MODE_LABEL: Record<ImportSettings['proxyMode'], string> = {
+  none: '不指定', fixed: '固定一个', rotate: '轮换', least_used: '最少使用',
+}
+
+export function describeSettings(s: ImportSettings | null): string {
+  if (!s) return '未加载'
+  const group = s.groupIds.length ? `分组 ${s.groupIds.length} 个` : '不分组'
+  const picked = s.proxyMode !== 'none' && s.proxyIds.length ? `（${s.proxyIds.length} 个）` : ''
+  return `${group} · 代理：${MODE_LABEL[s.proxyMode]}${picked}`
+}
+
+/** 运行前调用。有未保存修改时让用户确认；返回 false 表示取消运行。 */
+export function confirmRunSettings(): boolean {
+  if (!importSettingsState.dirty) return true
+  return confirm(
+    `「导入配置」有未保存的修改。本次运行仍使用已保存的配置：${describeSettings(importSettingsState.saved)}。\n\n继续运行吗？（取消后可先点「保存配置」）`,
+  )
+}

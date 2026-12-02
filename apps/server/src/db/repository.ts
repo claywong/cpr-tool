@@ -154,22 +154,25 @@ export class Repository {
   // ---------- accounts ----------
 
   /** 批量新增；已存在的邮箱计入 duplicates。 */
-  addMany(items: ParsedAccount[]): { added: number; duplicates: string[] } {
+  addMany(items: ParsedAccount[]): { added: number; addedIds: number[]; duplicates: string[] } {
     const insert = this.db.prepare(
       `INSERT OR IGNORE INTO accounts (email, password_enc, mfa_secret_enc, status, created_at, updated_at)
        VALUES (?, ?, ?, 'pending', ?, ?)`,
     )
     const duplicates: string[] = []
+    const addedIds: number[] = []
     let added = 0
     this.db.transaction(() => {
       for (const a of items) {
         const ts = now()
         const res = insert.run(a.email, this.crypto.encrypt(a.password), this.crypto.encrypt(a.mfaSecret), ts, ts)
-        if (res.changes === 1) added += 1
-        else duplicates.push(a.email)
+        if (res.changes === 1) {
+          added += 1
+          addedIds.push(Number(res.lastInsertRowid))
+        } else duplicates.push(a.email)
       }
     })()
-    return { added, duplicates }
+    return { added, addedIds, duplicates }
   }
 
   list(opts: { status?: AccountStatus; search?: string; page?: number; pageSize?: number }): {

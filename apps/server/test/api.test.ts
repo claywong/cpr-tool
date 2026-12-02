@@ -44,6 +44,17 @@ describe('API：cpr 账号与本地账号对照、重新导入', () => {
     expect(byEmail['bob@example.com']).toMatchObject({ localAccountId: null, localStatus: null })
   })
 
+  it('import-text 返回新增账号的 ID，可直接用于启动运行', async () => {
+    const r = await json('POST', '/api/accounts/import-text', { text: 'a@example.com----p----M\nb@example.com----p----M' })
+    expect(r.data.addedIds).toEqual([1, 2])
+    const again = await json('POST', '/api/accounts/import-text', { text: 'a@example.com----p----M\nc@example.com----p----M' })
+    // INSERT OR IGNORE 可能消耗自增号，所以只断言返回的 ID 对应真实的新账号
+    expect(again.data.addedIds).toHaveLength(1)
+    const list = await json('GET', '/api/accounts?search=c@example.com')
+    expect(list.data.items.map((i: { id: number }) => i.id)).toEqual(again.data.addedIds)
+    expect(again.data.skipped).toHaveLength(1)
+  })
+
   it('对已导入的本地账号再次运行：重新授权并导入，cpr 请求再次发出', async () => {
     await json('POST', '/api/accounts/import-text', { text: 'alice@example.com----pw----MFA' })
     await json('POST', '/api/jobs', {})

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, type CprAccount, type PageMeta } from '../api/client'
+import { confirmRunSettings } from '../stores/importSettings'
 
 const props = defineProps<{ refreshKey: number; locked: boolean }>()
 const emit = defineEmits<{ changed: [] }>()
@@ -31,6 +32,7 @@ async function load() {
 async function reimport(a: CprAccount) {
   if (a.localAccountId === null) return
   if (!confirm(`将重新授权并导入 ${a.email}（会向授权站提交该账号，并更新 cpr 中的同一账号）。继续？`)) return
+  if (!confirmRunSettings()) return
   error.value = ''
   notice.value = ''
   try {

@@ -87,7 +87,7 @@ export const api = {
   saveSettings: (s: ImportSettings) => request<ImportSettings>('/api/settings', { method: 'PUT', body: JSON.stringify(s) }),
   cprOptions: () => request<{ groups: CprGroup[]; proxies: CprProxy[] }>('/api/cpr/options'),
   importText: (text: string) =>
-    request<{ added: number; skipped: { line: number; reason: string }[] }>('/api/accounts/import-text', {
+    request<{ added: number; addedIds: number[]; skipped: { line: number; reason: string }[] }>('/api/accounts/import-text', {
       method: 'POST', body: JSON.stringify({ text }),
     }),
   remove: (id: number) => request<null>(`/api/accounts/${id}`, { method: 'DELETE' }),

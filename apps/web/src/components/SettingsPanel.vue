@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { api, type CprGroup, type CprProxy, type ImportSettings, type ProxyMode } from '../api/client'
+import { describeSettings, importSettingsState } from '../stores/importSettings'
 
 defineProps<{ locked: boolean }>()
 
@@ -30,12 +31,17 @@ async function load() {
   loadError.value = ''
   try {
     const [s, o] = await Promise.all([api.getSettings(), api.cprOptions()])
-    settings.value = s
+    settings.value = structuredClone(s)
+    importSettingsState.saved = s
     groups.value = o.groups
     proxies.value = o.proxies
   } catch (e) {
     loadError.value = (e as Error).message
-    settings.value ??= await api.getSettings().catch(() => null)
+    if (!settings.value) {
+      const s = await api.getSettings().catch(() => null)
+      settings.value = s ? structuredClone(s) : null
+      importSettingsState.saved = s
+    }
   }
 }
 
@@ -55,7 +61,9 @@ async function save() {
   message.value = ''
   error.value = ''
   try {
-    settings.value = await api.saveSettings(settings.value)
+    const saved = await api.saveSettings(settings.value)
+    importSettingsState.saved = saved
+    settings.value = structuredClone(saved)
     message.value = '已保存，下次导入起生效'
   } catch (e) {
     error.value = (e as Error).message
@@ -64,20 +72,22 @@ async function save() {
   }
 }
 
-const summary = computed(() => {
-  const s = settings.value
-  if (!s) return ''
-  const g = s.groupIds.length ? `分组 ${s.groupIds.length} 个` : '不分组'
-  const m = MODES.find((x) => x.value === s.proxyMode)?.label ?? ''
-  return `${g} · 代理：${m}${s.proxyIds.length && s.proxyMode !== 'none' ? `（${s.proxyIds.length} 个）` : ''}`
-})
+const dirty = computed(
+  () => !!settings.value && !!importSettingsState.saved && JSON.stringify(settings.value) !== JSON.stringify(importSettingsState.saved),
+)
+watch(dirty, (v) => { importSettingsState.dirty = v }, { immediate: true })
+const summary = computed(() => describeSettings(importSettingsState.saved))
 
 onMounted(load)
 </script>
 
 <template>
   <details class="card">
-    <summary><strong>导入配置</strong> <span class="muted">{{ summary }}</span></summary>
+    <summary>
+      <strong>导入配置</strong>
+      <span class="muted">已保存：{{ summary }}</span>
+      <span v-if="dirty" class="badge import_unknown">有未保存的修改</span>
+    </summary>
     <p v-if="loadError" class="err">加载 cpr 选项失败：{{ loadError }}</p>
     <div v-if="settings" style="margin-top: 12px; display: grid; gap: 14px">
       <div>
@@ -138,7 +148,7 @@ onMounted(load)
       </div>
 
       <div class="row">
-        <button class="primary" :disabled="saving || locked" @click="save">保存配置</button>
+        <button class="primary" :disabled="saving || locked || !dirty" @click="save">保存配置</button>
         <span v-if="locked" class="muted">任务运行中，暂不能修改</span>
         <span v-if="message" class="muted">{{ message }}</span>
         <span v-if="error" class="err">{{ error }}</span>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { api, type Job } from '../api/client'
+import { confirmRunSettings } from '../stores/importSettings'
 
 const props = defineProps<{ runningJobId: number | null }>()
 const emit = defineEmits<{ changed: [] }>()
@@ -45,6 +46,7 @@ function follow(id: number) {
 }
 
 async function start() {
+  if (!confirmRunSettings()) return
   error.value = ''
   try {
     const { jobId: id } = await api.startJob({

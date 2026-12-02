@@ -88,12 +88,12 @@ export function registerApi(app: FastifyInstance, { repo, cpr, runner, importSet
     const body = req.body as { text?: unknown } | null
     if (!body || typeof body.text !== 'string' || !body.text.trim()) return fail(reply, 400, 'text 不能为空')
     const parsed = parseAccountLines(body.text)
-    const { added, duplicates } = repo.addMany(parsed.accounts)
+    const { added, addedIds, duplicates } = repo.addMany(parsed.accounts)
     const skipped = [
       ...parsed.skipped,
       ...duplicates.map((email) => ({ line: 0, reason: `账号已存在：${email}` })),
     ]
-    return ok({ added, skipped })
+    return ok({ added, addedIds, skipped })
   })
 
   app.delete('/api/accounts/:id', async (req, reply) => {

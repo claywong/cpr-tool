@@ -72,7 +72,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
     </section>
 
     <template v-else>
-      <ImportPanel @imported="onChanged" />
+      <ImportPanel :locked="health?.runningJobId != null" @imported="onChanged" />
       <SettingsPanel :locked="health?.runningJobId != null" />
       <RunPanel :running-job-id="health?.runningJobId ?? null" @changed="onChanged" />
       <div class="row tabs">
