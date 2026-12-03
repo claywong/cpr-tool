@@ -34,6 +34,8 @@ export interface CprAccount {
   /** 上游工作空间 ID（ChatGPT account id） */
   upstreamAccountId: string | null
   planType: string
+  /** 账号在 cpr 中绑定的出口代理 ID；未绑定为 null（代理被禁用时仍保留 ID） */
+  outboundProxyId: string | null
   enabled: boolean
   hasRefreshToken: boolean
   addedAt: string
@@ -162,6 +164,7 @@ export class CprClient {
       errorReason: (i.errorReason as string | null) ?? null,
       upstreamAccountId: (i.accountId as string | null) ?? null,
       planType: String(i.planTypeDisplay ?? ''),
+      outboundProxyId: (i.outboundProxyId as string | null) ?? null,
       enabled: Boolean(i.enabled),
       hasRefreshToken: Boolean(i.hasRefreshToken),
       addedAt: String(i.addedAt ?? ''),

@@ -21,6 +21,8 @@ export interface ImportSettings {
   pinWorkspace: boolean
   /** 导入后自动清理 free 账号：新账号是 free 则删除它；新账号不是 free 则删除同邮箱的 free 账号 */
   cleanupFree: boolean
+  /** 账号在 cpr 中已有出口代理时复用它，不再按代理策略重新选 */
+  reuseProxy: boolean
 }
 
 export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
@@ -32,6 +34,7 @@ export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
   proxyIds: [],
   pinWorkspace: false,
   cleanupFree: false,
+  reuseProxy: true,
 }
 
 const SETTINGS_KEY = 'import'
@@ -55,6 +58,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
   if (!isStringArray(merged.proxyIds)) throw new SettingsError('proxyIds 必须是字符串数组')
   if (typeof merged.enabled !== 'boolean') throw new SettingsError('enabled 必须是布尔值')
   if (typeof merged.pinWorkspace !== 'boolean') throw new SettingsError('pinWorkspace 必须是布尔值')
+  if (typeof merged.reuseProxy !== 'boolean') throw new SettingsError('reuseProxy 必须是布尔值')
   if (typeof merged.cleanupFree !== 'boolean') throw new SettingsError('cleanupFree 必须是布尔值')
   if (!Number.isInteger(merged.weight) || merged.weight < 1 || merged.weight > 100) {
     throw new SettingsError('weight 必须是 1–100 的整数')
@@ -76,6 +80,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
     proxyIds: [...new Set(merged.proxyIds)],
     pinWorkspace: merged.pinWorkspace,
     cleanupFree: merged.cleanupFree,
+    reuseProxy: merged.reuseProxy,
   }
 }
 
@@ -113,8 +118,11 @@ export class ImportSettingsService {
     return settings
   }
 
-  /** 为一次导入决定分组设置与出口代理。每个账号调用一次。 */
-  async resolve(): Promise<ResolvedTarget> {
+  /**
+   * 为一次导入决定分组设置与出口代理。每个账号调用一次。
+   * @param reuseProxyId 该账号在 cpr 中已绑定的代理 ID。开启「复用代理」且该代理仍启用时直接使用，不推进轮换游标。
+   */
+  async resolve(reuseProxyId?: string | null): Promise<ResolvedTarget> {
     const s = this.get()
     const extras: ImportExtras = {}
     const notes: string[] = []
@@ -127,7 +135,20 @@ export class ImportSettingsService {
       }
       notes.push(`分组 ${s.groupIds.length} 个`)
     }
-    if (s.proxyMode === 'fixed') {
+    let reused = false
+    if (s.reuseProxy && reuseProxyId) {
+      const hit = (await this.cpr.listProxies()).find((p) => p.id === reuseProxyId)
+      if (hit?.enabled) {
+        extras.outboundProxyId = hit.id
+        notes.push(`复用账号已有代理 ${hit.name}（${endpointOf(hit.endpoint)}）`)
+        reused = true
+      } else {
+        notes.push(`账号已有代理${hit ? '已停用' : '已不存在'}，改按代理策略选择`)
+      }
+    }
+    if (reused) {
+      // 已复用，不再按策略选代理
+    } else if (s.proxyMode === 'fixed') {
       extras.outboundProxyId = s.proxyIds[0]
       const hit = (await this.cpr.listProxies()).find((p) => p.id === s.proxyIds[0])
       notes.push(`固定代理 ${hit ? `${hit.name}（${endpointOf(hit.endpoint)}）` : s.proxyIds[0]}`)

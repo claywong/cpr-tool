@@ -191,7 +191,7 @@ export class JobRunner extends EventEmitter {
     }
     let target
     try {
-      target = await this.importSettings.resolve()
+      target = await this.importSettings.resolve(await this.boundProxyOf(s))
     } catch (e) {
       return this.fail(jobId, s, 'import_failed', e instanceof Error ? e.message : '导入配置不可用')
     }
@@ -203,6 +203,25 @@ export class JobRunner extends EventEmitter {
     const found = await this.lookup(s.email)
     if (found) return await this.succeed(jobId, s, found, false)
     this.fail(jobId, s, 'import_unknown', `${outcome.message}（cpr 目录中未找到该账号，可重试）`)
+  }
+
+  /**
+   * 该邮箱在 cpr 中已绑定的出口代理 ID（复用代理开关关闭、没有绑定或查询失败时为 null）。
+   * 同邮箱有多条时，优先取上游空间与本地记录一致的，其次取非 free 的，最后取任意一条。
+   */
+  private async boundProxyOf(s: AccountSecrets): Promise<string | null> {
+    if (!this.importSettings.get().reuseProxy) return null
+    try {
+      const page = await this.cpr.listAccounts({ search: s.email, pageSize: 50 })
+      const bound = page.items.filter((i) => i.email?.toLowerCase() === s.email.toLowerCase() && i.outboundProxyId)
+      const pick =
+        bound.find((i) => s.upstreamAccountId && i.upstreamAccountId === s.upstreamAccountId) ??
+        bound.find((i) => i.planType.toLowerCase() !== 'free') ??
+        bound[0]
+      return pick?.outboundProxyId ?? null
+    } catch {
+      return null
+    }
   }
 
   private async lookup(email: string): Promise<string | null> {

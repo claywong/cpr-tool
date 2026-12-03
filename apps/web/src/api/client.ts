@@ -51,6 +51,7 @@ export interface ImportSettings {
   proxyIds: string[]
   pinWorkspace: boolean
   cleanupFree: boolean
+  reuseProxy: boolean
 }
 export interface CprGroup { id: string; name: string; enabled: boolean; color: string }
 export interface CprProxy { id: string; name: string; endpoint: string; enabled: boolean; accountCount: number }

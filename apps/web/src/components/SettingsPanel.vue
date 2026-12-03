@@ -116,6 +116,14 @@ onMounted(load)
 
       <div>
         <h2>出口代理（IP）</h2>
+        <label>
+          <input v-model="settings.reuseProxy" type="checkbox" />
+          账号在 cpr 里已有出口代理时，复用它
+        </label>
+        <p class="muted">
+          按邮箱在 cpr 中查找已有账号（含旧的 free 账号）。找到已绑定且仍启用的代理就直接使用，不再按下面的策略选，也不推进轮换。
+          代理已停用或已不存在时，改按下面的策略选。首次导入的账号没有已有代理，按策略选。
+        </p>
         <div class="row">
           <label v-for="m in MODES" :key="m.value" :title="m.hint">
             <input v-model="settings.proxyMode" type="radio" :value="m.value" /> {{ m.label }}

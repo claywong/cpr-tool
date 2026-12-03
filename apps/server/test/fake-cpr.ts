@@ -10,7 +10,7 @@ export interface FakeCpr {
   imports: string[]
   /** 设置后，账号列表接口返回这些行（含 status、errorReason、accountId） */
   /** cpr 账号目录；测试可直接放入已有账号 */
-  directory: { id: string; email: string; accountId: string; planTypeDisplay: string; status: string }[]
+  directory: { id: string; email: string; accountId: string; planTypeDisplay: string; status: string; outboundProxyId?: string | null }[]
   /** 下一次导入生成的账号套餐与上游空间 ID */
   nextPlan: string
   nextUpstream: string
@@ -50,8 +50,8 @@ export async function startFakeCpr(adminKey: string): Promise<FakeCpr> {
     registerOnUnknown: false,
     close: async () => undefined,
   }
-  const entry = (id: string, email: string): FakeCpr['directory'][number] => ({
-    id, email, accountId: state.nextUpstream, planTypeDisplay: state.nextPlan, status: 'normal',
+  const entry = (id: string, email: string, outboundProxyId: string | null = null): FakeCpr['directory'][number] => ({
+    id, email, accountId: state.nextUpstream, planTypeDisplay: state.nextPlan, status: 'normal', outboundProxyId,
   })
   const server = createServer((req, res) => {
     const send = (code: number, body: unknown) => {
@@ -113,7 +113,7 @@ export async function startFakeCpr(adminKey: string): Promise<FakeCpr> {
           return send(502, { code: 50202, message: '执行结果未知', data: null })
         }
         const id = `acct_${directory.length + 1}`
-        directory.push(entry(id, email))
+        directory.push(entry(id, email, body.outboundProxyId ?? null))
         send(201, { code: 200, message: 'OK', data: { importedCount: 1, accountIds: [id] } })
       })
       return

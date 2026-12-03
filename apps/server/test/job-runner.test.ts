@@ -148,6 +148,55 @@ describe('JobRunner 端到端（授权站桩 + cpr 桩 + 真实 Chromium）', ()
     expect(statusOf('carol@example.com').error).toContain('没有可用的启用代理')
   })
 
+  describe('复用已有出口代理', () => {
+    const seed = (proxyId: string | null, plan = 'Free') =>
+      cpr.directory.push({ id: 'acct_old', email: 'alice@example.com', accountId: 'ws_old', planTypeDisplay: plan, status: 'normal', outboundProxyId: proxyId })
+
+    it('cpr 已有账号绑定了启用的代理：复用，且不推进轮换游标', async () => {
+      await settings.save({ proxyMode: 'rotate', proxyIds: ['proxy_a', 'proxy_b'] })
+      seed('proxy_b')
+      add('alice@example.com', 'carol@example.com')
+      runner.start({})
+      await runner.whenIdle()
+      expect(cpr.importBodies.map((b) => b.outboundProxyId)).toEqual(['proxy_b', 'proxy_a']) // carol 仍从游标 0 开始
+    })
+
+    it('代理策略为「不指定」时也复用', async () => {
+      seed('proxy_a')
+      add('alice@example.com')
+      runner.start({})
+      await runner.whenIdle()
+      expect(cpr.importBodies[0]).toMatchObject({ outboundProxyId: 'proxy_a' })
+    })
+
+    it('已有代理已停用：改按策略选择', async () => {
+      await settings.save({ proxyMode: 'fixed', proxyIds: ['proxy_a'] })
+      seed('proxy_c') // proxy_c 已停用
+      add('alice@example.com')
+      runner.start({})
+      await runner.whenIdle()
+      expect(cpr.importBodies[0]).toMatchObject({ outboundProxyId: 'proxy_a' })
+    })
+
+    it('没有已有账号，或开关关闭：按策略选择', async () => {
+      await settings.save({ proxyMode: 'fixed', proxyIds: ['proxy_a'], reuseProxy: false })
+      seed('proxy_b')
+      add('alice@example.com')
+      runner.start({})
+      await runner.whenIdle()
+      expect(cpr.importBodies[0]).toMatchObject({ outboundProxyId: 'proxy_a' })
+    })
+
+    it('同邮箱有多条：优先取非 free 账号的代理', async () => {
+      seed('proxy_a', 'Free')
+      cpr.directory.push({ id: 'acct_team', email: 'alice@example.com', accountId: 'ws_team', planTypeDisplay: 'Team', status: 'normal', outboundProxyId: 'proxy_b' })
+      add('alice@example.com')
+      runner.start({})
+      await runner.whenIdle()
+      expect(cpr.importBodies[0]).toMatchObject({ outboundProxyId: 'proxy_b' })
+    })
+  })
+
   describe('固定工作空间', () => {
     const calls: (string | undefined)[] = []
     let pinRunner: JobRunner
