@@ -23,6 +23,7 @@ const emit = defineEmits<{
 const LABEL: Record<AccountStatus, string> = {
   pending: '待授权', authorizing: '授权中', authorized: '已授权', importing: '导入中', imported: '已导入',
   auth_failed: '授权失败', import_failed: '导入失败', import_unknown: '导入结果未知',
+  free_only: '仅 free，未导入',
 }
 const statuses = Object.keys(LABEL) as AccountStatus[]
 const all = computed(() => Object.values(props.counts).reduce((a, b) => a + b, 0))

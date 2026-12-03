@@ -214,6 +214,16 @@ export class CprClient {
     return out
   }
 
+  /** 批量删除 cpr 账号（不可恢复）。失败时抛出异常。 */
+  async deleteAccounts(accountIds: string[]): Promise<void> {
+    if (accountIds.length === 0) return
+    const { status, body } = await this.call('/api/admin/accounts/delete', {
+      method: 'POST',
+      body: JSON.stringify({ provider: 'openai', accountIds }),
+    })
+    if (status !== 200) throw new Error(`删除 cpr 账号失败：HTTP ${status} ${scrub(body.message ?? '')}`)
+  }
+
   /** 按邮箱在 cpr 账号目录中查找；找到返回 cpr 账号 ID，否则 null。 */
   async findAccountByEmail(email: string): Promise<string | null> {
     const { status, body } = await this.call(

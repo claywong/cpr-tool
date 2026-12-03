@@ -18,7 +18,7 @@ th { background: #f0f2f5; }
 .badge { padding: 2px 8px; border-radius: 10px; font-size: 12px; background: #e5e7eb; color: #374151; }
 .badge.imported { background: #d1fae5; color: #065f46; }
 .badge.auth_failed, .badge.import_failed { background: #fee2e2; color: #991b1b; }
-.badge.import_unknown { background: #fef3c7; color: #92400e; }
+.badge.free_only, .badge.import_unknown { background: #fef3c7; color: #92400e; }
 .badge.authorizing, .badge.importing, .badge.authorized { background: #dbeafe; color: #1e40af; }
 .muted { color: #6b7280; font-size: 12px; }
 .log { height: 180px; overflow: auto; background: #0d1117; color: #c9d1d9; padding: 8px; border-radius: 6px; font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; }

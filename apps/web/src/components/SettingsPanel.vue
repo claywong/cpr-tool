@@ -158,6 +158,15 @@ onMounted(load)
           开启后，重新导入会把上次记录的空间 ID 传给授权站。守护的自动模式要求开启本项。
           首次导入没有记录，不受影响。（该做法尚未用真实账号验证）
         </p>
+        <label>
+          <input v-model="settings.cleanupFree" type="checkbox" />
+          导入后自动清理 free 账号
+        </label>
+        <p class="muted">
+          导入成功后读取 cpr 中同邮箱的账号：新账号是 free 时，从 cpr 删除它，本地状态记为「仅 free，未导入」；
+          新账号不是 free 时，删除同邮箱的 free 账号。删除不可恢复。只处理本次导入的邮箱，不清理历史数据。
+          无法确定新账号是哪一条时不删除。
+        </p>
       </div>
 
       <div class="row">

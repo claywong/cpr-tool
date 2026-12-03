@@ -1,7 +1,7 @@
 /** 后端接口封装。沿用 cpr 的信封 { code, message, data }。 */
 export type AccountStatus =
   | 'pending' | 'authorizing' | 'authorized' | 'importing' | 'imported'
-  | 'auth_failed' | 'import_failed' | 'import_unknown'
+  | 'auth_failed' | 'import_failed' | 'import_unknown' | 'free_only'
 
 export interface Account {
   id: number
@@ -50,6 +50,7 @@ export interface ImportSettings {
   proxyMode: ProxyMode
   proxyIds: string[]
   pinWorkspace: boolean
+  cleanupFree: boolean
 }
 export interface CprGroup { id: string; name: string; enabled: boolean; color: string }
 export interface CprProxy { id: string; name: string; endpoint: string; enabled: boolean; accountCount: number }

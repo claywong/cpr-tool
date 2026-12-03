@@ -17,10 +17,11 @@ export type AccountStatus =
   | 'auth_failed'
   | 'import_failed'
   | 'import_unknown'
+  | 'free_only'
 
 export const ACCOUNT_STATUSES: AccountStatus[] = [
   'pending', 'authorizing', 'authorized', 'importing', 'imported',
-  'auth_failed', 'import_failed', 'import_unknown',
+  'auth_failed', 'import_failed', 'import_unknown', 'free_only',
 ]
 
 export interface AccountView {
@@ -325,6 +326,13 @@ export class Repository {
     this.db
       .prepare(`UPDATE accounts SET status='imported', error=NULL, rt_enc=NULL, cpr_account_id=?, updated_at=? WHERE id=?`)
       .run(cprAccountId, now(), id)
+  }
+
+  /** 授权结果是 free 且已从 cpr 删除：不保留 cpr 账号 ID，不改上游空间记录。 */
+  markFreeOnly(id: number, message: string): void {
+    this.db
+      .prepare(`UPDATE accounts SET status='free_only', error=?, rt_enc=NULL, cpr_account_id=NULL, updated_at=? WHERE id=?`)
+      .run(message, now(), id)
   }
 
   setUpstream(id: number, upstreamAccountId: string | null): void {

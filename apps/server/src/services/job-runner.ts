@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import type { AuthSiteClient } from '../clients/auth-site-client'
-import type { CprClient } from '../clients/cpr-client'
+import type { CprAccount, CprClient } from '../clients/cpr-client'
 import type { AccountSecrets, AccountStatus, Repository } from '../db/repository'
 import { scrub } from '../lib/mask'
 import type { ImportSettingsService } from './import-settings'
@@ -94,7 +94,8 @@ export class JobRunner extends EventEmitter {
       const pin = this.importSettings.get().pinWorkspace
       const groups = new Map<string, AccountSecrets[]>()
       for (const s of needAuth) {
-        const ws = (pin && s.upstreamAccountId) || opts.workspaceId || ''
+        const pinned = pin ? await this.pinTarget(jobId, s) : null
+        const ws = pinned || opts.workspaceId || ''
         groups.set(ws, [...(groups.get(ws) ?? []), s])
       }
       for (const [ws, list] of groups) {
@@ -109,6 +110,28 @@ export class JobRunner extends EventEmitter {
       this.repo.finishJob(jobId, status)
       this.emit('event', { type: 'done', jobId, status } satisfies JobEvent)
     }
+  }
+
+  /**
+   * 固定工作空间的目标 ID。记录的空间在 cpr 中是 free 时返回 null：
+   * 账号可能已升级到付费空间，继续固定会一直授权到 free。
+   * cpr 中找不到该空间的账号、或查询失败时，保持固定。
+   */
+  private async pinTarget(jobId: number, s: AccountSecrets): Promise<string | null> {
+    if (!s.upstreamAccountId) return null
+    try {
+      const page = await this.cpr.listAccounts({ search: s.email, pageSize: 50 })
+      const hit = page.items.find(
+        (i) => i.email?.toLowerCase() === s.email.toLowerCase() && i.upstreamAccountId === s.upstreamAccountId,
+      )
+      if (hit && hit.planType.toLowerCase() === 'free') {
+        this.log(jobId, `${s.email}：记录的工作空间 ${s.upstreamAccountId} 在 cpr 中是 free，本次不固定工作空间`)
+        return null
+      }
+    } catch {
+      // 查询失败时保持固定
+    }
+    return s.upstreamAccountId
   }
 
   private async authAndImport(
@@ -164,7 +187,7 @@ export class JobRunner extends EventEmitter {
     // 上次结果未知：先核对 cpr 账号目录，已存在则不重复导入
     if (s.status === 'import_unknown') {
       const found = await this.lookup(s.email)
-      if (found) return await this.succeed(jobId, s, found)
+      if (found) return await this.succeed(jobId, s, found, false)
     }
     let target
     try {
@@ -178,7 +201,7 @@ export class JobRunner extends EventEmitter {
     if (outcome.kind === 'ok') return await this.succeed(jobId, s, outcome.accountIds[0] ?? null)
     if (outcome.kind === 'rejected') return this.fail(jobId, s, 'import_failed', outcome.message)
     const found = await this.lookup(s.email)
-    if (found) return await this.succeed(jobId, s, found)
+    if (found) return await this.succeed(jobId, s, found, false)
     this.fail(jobId, s, 'import_unknown', `${outcome.message}（cpr 目录中未找到该账号，可重试）`)
   }
 
@@ -190,10 +213,21 @@ export class JobRunner extends EventEmitter {
     }
   }
 
-  private async succeed(jobId: number, s: AccountSecrets, cprAccountId: string | null): Promise<void> {
+  /**
+   * @param idTrusted 账号 ID 是否来自导入响应。按邮箱查目录得到的 ID 可能是同邮箱的旧账号，不可信。
+   */
+  private async succeed(jobId: number, s: AccountSecrets, cprAccountId: string | null, idTrusted = true): Promise<void> {
     this.repo.markImported(s.id, cprAccountId)
+    const freeOnly = await this.postImportCheck(jobId, s, idTrusted ? cprAccountId : null)
+    if (freeOnly) {
+      this.repo.markFreeOnly(s.id, freeOnly)
+      this.repo.setJobItem(jobId, s.id, 'free_only', freeOnly)
+      this.emit('event', {
+        type: 'item', jobId, accountId: s.id, email: s.email, status: 'free_only', message: freeOnly,
+      } satisfies JobEvent)
+      return
+    }
     this.repo.setJobItem(jobId, s.id, 'imported', null)
-    await this.postImportCheck(jobId, s, cprAccountId)
     this.emit('event', {
       type: 'item', jobId, accountId: s.id, email: s.email, status: 'imported', message: null,
     } satisfies JobEvent)
@@ -201,16 +235,19 @@ export class JobRunner extends EventEmitter {
 
   /**
    * 导入成功后核对 cpr：记录上游工作空间 ID；同邮箱出现多个账号时写入提醒。
-   * 核对失败不影响导入结果。
+   * 开启「清理 free」时先删除多余的 free 账号。核对失败不影响导入结果。
+   * 返回非空字符串表示：新账号是 free，已从 cpr 删除，调用方应把本地状态记为 free_only。
    */
-  private async postImportCheck(jobId: number, s: AccountSecrets, cprAccountId: string | null): Promise<void> {
+  private async postImportCheck(jobId: number, s: AccountSecrets, cprAccountId: string | null): Promise<string | null> {
     try {
       const page = await this.cpr.listAccounts({ search: s.email, pageSize: 50 })
       const same = page.items.filter((i) => i.email?.toLowerCase() === s.email.toLowerCase())
       const own = same.find((i) => i.id === cprAccountId) ?? (same.length === 1 ? same[0] : undefined)
-      if (own?.upstreamAccountId) this.repo.setUpstream(s.id, own.upstreamAccountId)
-      if (same.length > 1) {
-        const warning = `cpr 中该邮箱有 ${same.length} 个账号（上游工作空间不同），请检查是否重复`
+      const cleaned = await this.cleanupFree(jobId, s, own, same)
+      if (own?.upstreamAccountId && !cleaned.ownDeleted && own.planType.toLowerCase() !== 'free') this.repo.setUpstream(s.id, own.upstreamAccountId)
+      if (cleaned.ownDeleted) return `授权结果是 free 空间，已从 cpr 删除（没有可用的付费空间）`
+      if (cleaned.remaining > 1) {
+        const warning = `cpr 中该邮箱有 ${cleaned.remaining} 个账号（上游工作空间不同），请检查是否重复`
         this.repo.setWarning(s.id, warning)
         this.log(jobId, `${s.email}：${warning}`)
       } else {
@@ -219,6 +256,32 @@ export class JobRunner extends EventEmitter {
     } catch {
       // 核对只是附加检查，cpr 暂时查不到时跳过
     }
+    return null
+  }
+
+  /**
+   * 清理 free 账号。无法确定新账号是哪一条时不删除。删除失败只记日志，保留警告。
+   * 新账号是 free：删除新账号。新账号不是 free：删除同邮箱的其他 free 账号。
+   */
+  private async cleanupFree(
+    jobId: number,
+    s: AccountSecrets,
+    own: CprAccount | undefined,
+    same: CprAccount[],
+  ): Promise<{ ownDeleted: boolean; remaining: number }> {
+    const keep = { ownDeleted: false, remaining: same.length }
+    if (!this.importSettings.get().cleanupFree || !own) return keep
+    const isFree = (a: CprAccount): boolean => a.planType.toLowerCase() === 'free'
+    const victims = isFree(own) ? [own] : same.filter((i) => i.id !== own.id && isFree(i))
+    if (victims.length === 0) return keep
+    try {
+      await this.cpr.deleteAccounts(victims.map((v) => v.id))
+    } catch (e) {
+      this.log(jobId, `${s.email}：清理 free 账号失败：${scrub(e instanceof Error ? e.message : String(e))}`)
+      return keep
+    }
+    this.log(jobId, `${s.email}：已从 cpr 删除 ${victims.length} 个 free 账号（${victims.map((v) => v.id).join('、')}）`)
+    return { ownDeleted: isFree(own), remaining: same.length - victims.length }
   }
 
   private fail(jobId: number, s: AccountSecrets, status: AccountStatus, message: string): void {

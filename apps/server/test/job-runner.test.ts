@@ -148,6 +148,122 @@ describe('JobRunner 端到端（授权站桩 + cpr 桩 + 真实 Chromium）', ()
     expect(statusOf('carol@example.com').error).toContain('没有可用的启用代理')
   })
 
+  describe('固定工作空间', () => {
+    const calls: (string | undefined)[] = []
+    let pinRunner: JobRunner
+    beforeEach(async () => {
+      calls.length = 0
+      const cprClient = new CprClient(cpr.url, 'KEY', { retries: 0, backoffMs: 1 })
+      pinRunner = new JobRunner(
+        repo,
+        cprClient,
+        {
+          authorizeBatch: async (accounts, opts) => {
+            calls.push(opts.workspaceId)
+            return accounts.map((a) => ({ email: a.email, status: 'success' as const, refreshToken: `rt_fake_${a.email.split('@')[0]}_0123456789` }))
+          },
+        },
+        { batchSize: 2, batchTimeoutMs: 30_000 },
+        settings,
+      )
+      await settings.save({ pinWorkspace: true })
+    })
+    const seed = (plan: string) => {
+      add('alice@example.com')
+      const id = repo.list({ search: 'alice' }).items[0].id
+      repo.setUpstream(id, 'ws_old')
+      cpr.directory.push({ id: 'acct_old', email: 'alice@example.com', accountId: 'ws_old', planTypeDisplay: plan, status: 'normal' })
+    }
+
+    it('记录的空间在 cpr 中是 Team：继续固定', async () => {
+      seed('Team')
+      pinRunner.start({})
+      await pinRunner.whenIdle()
+      expect(calls).toEqual(['ws_old'])
+    })
+
+    it('记录的空间在 cpr 中是 free：本次不固定，让授权站重新选空间', async () => {
+      seed('Free')
+      pinRunner.start({})
+      await pinRunner.whenIdle()
+      expect(calls).toEqual([undefined])
+    })
+
+    it('新导入的 free 账号不记录上游空间', async () => {
+      add('alice@example.com')
+      cpr.nextPlan = 'Free'
+      cpr.nextUpstream = 'ws_free'
+      pinRunner.start({})
+      await pinRunner.whenIdle()
+      expect(statusOf('alice@example.com').upstreamAccountId).toBeNull()
+    })
+  })
+
+  describe('清理 free 账号', () => {
+    const seedFree = (email: string) =>
+      cpr.directory.push({ id: 'acct_old', email, accountId: 'ws_free', planTypeDisplay: 'Free', status: 'normal' })
+
+    it('开关默认关闭：不删除，只提示同邮箱重复', async () => {
+      seedFree('alice@example.com')
+      add('alice@example.com')
+      runner.start({})
+      await runner.whenIdle()
+      expect(cpr.deleted).toEqual([])
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported' })
+      expect(statusOf('alice@example.com').warning).toContain('2 个账号')
+    })
+
+    it('新账号是 Team：删除同邮箱的 free 账号，不再有重复提示', async () => {
+      await settings.save({ cleanupFree: true })
+      seedFree('alice@example.com')
+      seedFree('other@example.com') // 其他邮箱的 free 账号不受影响
+      add('alice@example.com')
+      runner.start({})
+      await runner.whenIdle()
+      expect(cpr.deleted).toEqual(['acct_old'])
+      expect(cpr.directory.map((d) => d.email).sort()).toEqual(['alice@example.com', 'other@example.com'])
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported', warning: null, upstreamAccountId: 'ws_team' })
+    })
+
+    it('新账号是 free：从 cpr 删除它，本地记为 free_only 且不记录上游空间', async () => {
+      await settings.save({ cleanupFree: true })
+      cpr.nextPlan = 'Free'
+      cpr.nextUpstream = 'ws_free'
+      add('alice@example.com')
+      runner.start({})
+      await runner.whenIdle()
+      expect(cpr.directory).toEqual([])
+      expect(statusOf('alice@example.com')).toMatchObject({
+        status: 'free_only', hasRt: false, cprAccountId: null, upstreamAccountId: null,
+      })
+      expect(repo.getJob(1)!.items[0].status).toBe('free_only')
+      expect(events.some((e) => e.type === 'item' && e.status === 'free_only')).toBe(true)
+    })
+
+    it('删除失败：保持 imported，保留重复提示', async () => {
+      await settings.save({ cleanupFree: true })
+      cpr.failDelete = true
+      seedFree('alice@example.com')
+      add('alice@example.com')
+      runner.start({})
+      await runner.whenIdle()
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported' })
+      expect(statusOf('alice@example.com').warning).toContain('2 个账号')
+    })
+
+    it('无法确定新账号是哪一条时不删除', async () => {
+      await settings.save({ cleanupFree: true })
+      seedFree('alice@example.com')
+      cpr.nextPlan = 'Free'
+      cpr.nextImport = 'unknown'
+      cpr.registerOnUnknown = true
+      add('alice@example.com')
+      runner.start({}) // unknown 后按邮箱找到的是 acct_old，目录里同邮箱有 2 条，无法判断哪条是新账号
+      await runner.whenIdle()
+      expect(cpr.deleted).toEqual([])
+    })
+  })
+
   it('同一时刻只允许一个任务；没有可运行账号时报错', async () => {
     expect(() => runner.start({})).toThrow(NothingToRunError)
     add('alice@example.com')

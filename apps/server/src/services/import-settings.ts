@@ -19,6 +19,8 @@ export interface ImportSettings {
   proxyIds: string[]
   /** 重新导入时，把上次导入记录的上游工作空间 ID 传给授权站，避免选到别的空间而在 cpr 产生重复账号 */
   pinWorkspace: boolean
+  /** 导入后自动清理 free 账号：新账号是 free 则删除它；新账号不是 free 则删除同邮箱的 free 账号 */
+  cleanupFree: boolean
 }
 
 export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
@@ -29,6 +31,7 @@ export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
   proxyMode: 'none',
   proxyIds: [],
   pinWorkspace: false,
+  cleanupFree: false,
 }
 
 const SETTINGS_KEY = 'import'
@@ -52,6 +55,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
   if (!isStringArray(merged.proxyIds)) throw new SettingsError('proxyIds 必须是字符串数组')
   if (typeof merged.enabled !== 'boolean') throw new SettingsError('enabled 必须是布尔值')
   if (typeof merged.pinWorkspace !== 'boolean') throw new SettingsError('pinWorkspace 必须是布尔值')
+  if (typeof merged.cleanupFree !== 'boolean') throw new SettingsError('cleanupFree 必须是布尔值')
   if (!Number.isInteger(merged.weight) || merged.weight < 1 || merged.weight > 100) {
     throw new SettingsError('weight 必须是 1–100 的整数')
   }
@@ -71,6 +75,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
     proxyMode: merged.proxyMode as ProxyMode,
     proxyIds: [...new Set(merged.proxyIds)],
     pinWorkspace: merged.pinWorkspace,
+    cleanupFree: merged.cleanupFree,
   }
 }
 
