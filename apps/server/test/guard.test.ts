@@ -56,6 +56,22 @@ describe('守护与固定工作空间', () => {
     expect(built.repo.listGuardEvents().map((e) => e.kind)).toContain('would_reimport')
   })
 
+  it('检查完成日志：启动后第一次和 error 数量变化时记录，无变化不记录；摘要落库', async () => {
+    const checks = () => built.repo.listGuardEvents().filter((e) => e.kind === 'check')
+    cpr.accountRows = [row('a@example.com')]
+    enable('dry_run')
+    await built.guard.tick()
+    expect(checks()).toHaveLength(1)
+    expect(checks()[0].message).toContain('cpr 共 1 个账号，error 0 个')
+    await built.guard.tick()
+    expect(checks()).toHaveLength(1) // 无变化
+    cpr.accountRows = [row('a@example.com', 'error', 'account_banned')]
+    await built.guard.tick()
+    expect(checks()).toHaveLength(2)
+    expect(checks()[0].message).toContain('error 1 个，上一轮 0 个')
+    expect(built.repo.getSetting<{ errorCount: number }>('guardLast')?.errorCount).toBe(1)
+  })
+
   it('分类：被封只告警、无本地账号、原因不在名单、正常账号不处理', async () => {
     addLocal('banned@example.com', 'odd@example.com')
     cpr.accountRows = [

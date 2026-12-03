@@ -361,5 +361,6 @@ cpr-tool/
 - 表：`guard_state`（每账号尝试次数、冷却、是否放弃）、`guard_events`（最近 500 条事件）；`accounts` 新增 `upstream_account_id`、`warning`（旧库启动时自动补列）。
 - 设置存 `settings` 表键 `guard`。
 - `GET /api/guard`（设置、状态、事件）、`PUT /api/guard`、`POST /api/guard/check`（立即检查一轮；自动模式下会真实触发）。
+- 最近一次检查的摘要存 `settings` 表键 `guardLast`（每次覆盖），重启后页面仍显示。事件 `check`（检查完成）只在服务启动后的第一次检查、或 error 数量与上一轮不同时记录，无变化不写，避免挤掉重要事件。
 - 定时器：服务启动后每分钟检查是否到点，修改间隔和开关无需重启。
 - 页面：「守护」标签页；「cpr 中的全部账号」的状态列显示 `errorReason` 中文说明。

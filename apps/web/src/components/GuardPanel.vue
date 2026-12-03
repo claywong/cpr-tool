@@ -20,7 +20,7 @@ const DECISION: Record<string, string> = {
 }
 const EVENT: Record<string, string> = {
   would_reimport: '干跑：将重新导入', trigger: '触发重新导入', reimported: '重新导入成功', reimport_failed: '重新导入失败',
-  alert: '告警', busy: '任务忙，跳过', auto_disabled: '守护已自动关闭', error: '检查出错',
+  check: '检查完成', alert: '告警', busy: '任务忙，跳过', auto_disabled: '守护已自动关闭', error: '检查出错',
 }
 
 const pinOn = computed(() => importSettingsState.saved?.pinWorkspace === true)

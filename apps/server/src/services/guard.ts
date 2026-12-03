@@ -43,6 +43,7 @@ export const MAX_ATTEMPTS = BACKOFF_MINUTES.length
 const MAX_CONSECUTIVE_FAILED_JOBS = 3
 const SETTINGS_KEY = 'guard'
 const META_KEY = 'guardMeta'
+const LAST_KEY = 'guardLast'
 
 export class GuardSettingsError extends Error {}
 
@@ -110,6 +111,7 @@ export class GuardService {
   private ticking = false
   private lastTickAt: Date | null = null
   private lastResult: TickResult | null = null
+  private startupLogged = false
 
   constructor(
     private readonly repo: Repository,
@@ -134,9 +136,11 @@ export class GuardService {
 
   status(): { lastTickAt: string | null; nextTickAt: string | null; running: boolean; lastResult: TickResult | null } {
     const s = this.getSettings()
-    const next =
-      s.enabled && this.lastTickAt ? new Date(this.lastTickAt.getTime() + s.intervalMinutes * 60_000).toISOString() : null
-    return { lastTickAt: this.lastTickAt?.toISOString() ?? null, nextTickAt: next, running: this.timer !== null, lastResult: this.lastResult }
+    // 重启后内存为空，回退到上次落库的摘要，页面仍能看到守护最近一次检查
+    const last = this.lastResult ?? this.repo.getSetting<TickResult>(LAST_KEY)
+    const lastAt = this.lastTickAt ?? (last ? new Date(last.at) : null)
+    const next = s.enabled && lastAt ? new Date(lastAt.getTime() + s.intervalMinutes * 60_000).toISOString() : null
+    return { lastTickAt: lastAt?.toISOString() ?? null, nextTickAt: next, running: this.timer !== null, lastResult: last }
   }
 
   /** 启动定时器：每分钟看一次是否到点，这样修改间隔和开关无需重启。 */
@@ -199,6 +203,7 @@ export class GuardService {
       at: at.toISOString(), mode, checked: accounts.length, errorCount: errors.length, candidates, skippedReason: null,
     }
     this.recordAlerts(candidates)
+    this.recordCheck(result)
     const todo = candidates.filter((c) => c.decision === 'would_reimport')
     if (mode === 'dry_run') {
       todo.forEach((c) => this.repo.addGuardEvent('would_reimport', c.email, c.reason, '干跑：满足重新导入条件'))
@@ -209,7 +214,21 @@ export class GuardService {
       result.skippedReason = '自动模式需要开启「固定工作空间」，本轮按干跑处理'
     }
     this.lastResult = result
+    this.repo.setSetting(LAST_KEY, result)
     return result
+  }
+
+  /**
+   * 「检查完成」日志：只在服务启动后的第一次检查、或 error 数量与上一轮不同时记录。
+   * 无变化的检查不写日志，避免挤掉重要事件；最近一次检查的摘要另存（LAST_KEY）。
+   */
+  private recordCheck(result: TickResult): void {
+    const prev = this.lastResult ?? this.repo.getSetting<TickResult>(LAST_KEY)
+    const changed = prev !== null && prev.errorCount !== result.errorCount
+    if (this.startupLogged && !changed) return
+    this.startupLogged = true
+    const trend = prev ? `，上一轮 ${prev.errorCount} 个` : ''
+    this.repo.addGuardEvent('check', null, null, `检查完成：cpr 共 ${result.checked} 个账号，error ${result.errorCount} 个${trend}`)
   }
 
   /** 对单个 cpr 的 error 账号做决定。 */
