@@ -44,6 +44,53 @@ describe('API：cpr 账号与本地账号对照、重新导入', () => {
     expect(byEmail['bob@example.com']).toMatchObject({ localAccountId: null, localStatus: null })
   })
 
+  describe('批量删除本地账号', () => {
+    const del = async (payload: unknown) =>
+      (await built.app.inject({ method: 'POST', url: '/api/accounts/delete', payload: payload as object })).json()
+    const localEmails = async () => (await json('GET', '/api/accounts')).data.items.map((i: { email: string }) => i.email).sort()
+
+    beforeEach(async () => {
+      const c = new CprClient(cpr.url, 'KEY')
+      await c.importRefreshToken('rt_fake_alice_0123456789')
+      cpr.directory.push({ id: 'acct_alice_free', email: 'alice@example.com', accountId: 'ws_free', planTypeDisplay: 'Free', status: 'normal' })
+      await c.importRefreshToken('rt_fake_bob_0123456789')
+      await json('POST', '/api/accounts/import-text', { text: 'alice@example.com----pw----MFA\nbob@example.com----pw----MFA\ncarol@example.com----pw----MFA' })
+    })
+
+    it('只删本地：cpr 不受影响', async () => {
+      const r = await del({ ids: [1, 2] })
+      expect(r.data).toEqual({ removed: 2, cprRemoved: 0 })
+      expect(await localEmails()).toEqual(['carol@example.com'])
+      expect(cpr.deleted).toEqual([])
+    })
+
+    it('同步删除 cpr：删除同邮箱的全部 cpr 账号，其他邮箱不动', async () => {
+      const r = await del({ ids: [1], deleteCpr: true })
+      expect(r.data).toEqual({ removed: 1, cprRemoved: 2 }) // alice 在 cpr 有 2 条
+      expect(cpr.directory.map((d) => d.email)).toEqual(['bob@example.com'])
+      expect(await localEmails()).toEqual(['bob@example.com', 'carol@example.com'])
+    })
+
+    it('本地账号在 cpr 里没有账号：cprRemoved 为 0', async () => {
+      const r = await del({ ids: [3], deleteCpr: true })
+      expect(r.data).toEqual({ removed: 1, cprRemoved: 0 })
+    })
+
+    it('cpr 删除失败：本地账号保持不变', async () => {
+      cpr.failDelete = true
+      const res = await built.app.inject({ method: 'POST', url: '/api/accounts/delete', payload: { ids: [1], deleteCpr: true } })
+      expect(res.statusCode).toBe(502)
+      expect(await localEmails()).toEqual(['alice@example.com', 'bob@example.com', 'carol@example.com'])
+    })
+
+    it('参数不合法返回 400', async () => {
+      for (const payload of [{}, { ids: [] }, { ids: ['a'] }, { ids: [1], deleteCpr: 'yes' }]) {
+        const res = await built.app.inject({ method: 'POST', url: '/api/accounts/delete', payload })
+        expect(res.statusCode).toBe(400)
+      }
+    })
+  })
+
   it('带 Content-Type: application/json 但没有请求体的 POST/DELETE 不报 400', async () => {
     const headers = { 'content-type': 'application/json' }
     const check = await built.app.inject({ method: 'POST', url: '/api/guard/check', headers })

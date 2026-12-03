@@ -347,6 +347,12 @@ export class Repository {
     return this.db.prepare('DELETE FROM accounts WHERE id=?').run(id).changes > 0
   }
 
+  /** 批量删除本地账号，返回实际删除数。 */
+  deleteMany(ids: number[]): number {
+    const del = this.db.prepare('DELETE FROM accounts WHERE id=?')
+    return this.db.transaction(() => ids.reduce((n, id) => n + del.run(id).changes, 0))()
+  }
+
   // ---------- guard ----------
 
   getGuardState(accountId: number): GuardStateRow | null {

@@ -139,6 +139,7 @@ pending ──► authorizing ──► authorized ──► importing ──►
 | `GET` | `/api/accounts` | 分页、按 `status` 和邮箱过滤；不返回密码、MFA 密钥、RT |
 | `POST` | `/api/accounts/import-text` | 体 `{text}`；返回 `{added, skipped:[{line, reason}]}` |
 | `DELETE` | `/api/accounts/:id` | 删除账号 |
+| `POST` | `/api/accounts/delete` | 体 `{ids, deleteCpr?}`，ids 为 1–500 个本地账号 ID；返回 `{removed, cprRemoved}`。`deleteCpr` 为 true 时先删除 cpr 中同邮箱的全部账号（含各工作空间），再删本地；cpr 删除失败返回 502，本地不删。任务运行中返回 409 |
 | `POST` | `/api/jobs` | 体 `{accountIds?, statuses?, retryCount?, workspaceId?}`；默认处理 `pending` 与 `auth_failed`；返回 `{jobId}` |
 | `GET` | `/api/jobs/:id` | 任务摘要与逐账号结果 |
 | `GET` | `/api/jobs/:id/events` | SSE，推送 `item_update`、`job_done` |

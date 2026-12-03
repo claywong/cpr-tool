@@ -31,6 +31,7 @@ const pages = computed(() => Math.max(1, Math.ceil(props.total / props.pageSize)
 
 const selected = ref<Set<number>>(new Set())
 const error = ref('')
+const notice = ref('')
 const allOnPage = computed(() => props.items.length > 0 && props.items.every((a) => selected.value.has(a.id)))
 
 // 翻页、过滤后清掉已不在当前页的选中项，避免误操作看不见的账号
@@ -72,10 +73,36 @@ const runSelected = () => {
 const runOne = (a: Account) =>
   run([a.id], a.status === 'imported' ? `${a.email} 已导入过，将重新授权并更新 cpr。继续？` : undefined)
 
-async function remove(a: Account) {
-  if (!confirm(`删除账号 ${a.email}？`)) return
-  await api.remove(a.id)
-  emit('changed')
+// 删除确认：行内「删除」与「删除选中」共用，确认条里可勾选是否同步删除 cpr 账号
+const pendingDelete = ref<Account[] | null>(null)
+const alsoCpr = ref(false)
+const deleting = ref(false)
+
+function askDelete(list: Account[]) {
+  if (list.length === 0) return
+  error.value = ''
+  alsoCpr.value = false
+  pendingDelete.value = list
+}
+const askDeleteSelected = () => askDelete(props.items.filter((a) => selected.value.has(a.id)))
+
+async function confirmDelete() {
+  const list = pendingDelete.value
+  if (!list) return
+  deleting.value = true
+  error.value = ''
+  try {
+    const r = await api.removeMany(list.map((a) => a.id), alsoCpr.value)
+    error.value = ''
+    notice.value = `已删除本地账号 ${r.removed} 个${alsoCpr.value ? `，同步删除 cpr 账号 ${r.cprRemoved} 个` : ''}`
+    pendingDelete.value = null
+    selected.value = new Set()
+    emit('changed')
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    deleting.value = false
+  }
 }
 
 const label = (a: Account) => (a.status === 'pending' ? '运行' : a.status === 'imported' ? '重新导入' : '重试')
@@ -97,7 +124,33 @@ const label = (a: Account) => (a.status === 'pending' ? '运行' : a.status === 
       <button class="primary" :disabled="locked || selected.size === 0" @click="runSelected">
         运行选中（{{ selected.size }}）
       </button>
+      <button class="danger" :disabled="locked || selected.size === 0" @click="askDeleteSelected">
+        删除选中（{{ selected.size }}）
+      </button>
     </div>
+    <div v-if="pendingDelete" class="modal-mask" @click.self="!deleting && (pendingDelete = null)">
+      <div class="modal" role="dialog" aria-modal="true">
+        <h2 style="margin: 0 0 8px">删除本地账号</h2>
+        <p>确认删除 {{ pendingDelete.length }} 个本地账号？</p>
+        <ul class="muted modal-list">
+          <li v-for="a in pendingDelete.slice(0, 8)" :key="a.id">{{ a.email }}</li>
+          <li v-if="pendingDelete.length > 8">… 另有 {{ pendingDelete.length - 8 }} 个</li>
+        </ul>
+        <label>
+          <input v-model="alsoCpr" type="checkbox" />
+          同步删除 cpr 中这些邮箱的账号
+        </label>
+        <p v-if="alsoCpr" class="err">将删除 cpr 中这些邮箱的全部账号（含各个工作空间），不可恢复。</p>
+        <p v-if="error" class="err">{{ error }}</p>
+        <div class="row" style="justify-content: flex-end; margin-top: 12px">
+          <button :disabled="deleting" @click="pendingDelete = null">取消</button>
+          <button class="danger" :disabled="deleting" @click="confirmDelete">
+            {{ deleting ? '删除中…' : alsoCpr ? '删除本地并同步删除 cpr' : '仅删除本地' }}
+          </button>
+        </div>
+      </div>
+    </div>
+    <p v-if="notice" class="muted">{{ notice }}</p>
     <p v-if="error" class="err">{{ error }}</p>
     <table>
       <thead>
@@ -118,7 +171,7 @@ const label = (a: Account) => (a.status === 'pending' ? '运行' : a.status === 
           </td>
           <td class="row">
             <button :disabled="locked" @click="runOne(a)">{{ label(a) }}</button>
-            <button class="danger" :disabled="locked" @click="remove(a)">删除</button>
+            <button class="danger" :disabled="locked" @click="askDelete([a])">删除</button>
           </td>
         </tr>
         <tr v-if="!items.length"><td colspan="6" class="muted">暂无账号</td></tr>

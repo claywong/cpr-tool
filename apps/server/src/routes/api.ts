@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { CprClient } from '../clients/cpr-client'
 import { ACCOUNT_STATUSES, type AccountStatus, type Repository } from '../db/repository'
+import { removeAccounts } from '../services/account-removal'
 import { parseAccountLines } from '../lib/parse-accounts'
 import { SettingsError, type ImportSettingsService } from '../services/import-settings'
 import { JobAlreadyRunningError, NothingToRunError, type JobEvent, type JobRunner } from '../services/job-runner'
@@ -94,6 +95,22 @@ export function registerApi(app: FastifyInstance, { repo, cpr, runner, importSet
       ...duplicates.map((email) => ({ line: 0, reason: `账号已存在：${email}` })),
     ]
     return ok({ added, addedIds, skipped })
+  })
+
+  /** 批量删除本地账号；deleteCpr 为 true 时同步删除 cpr 中同邮箱的账号。 */
+  app.post('/api/accounts/delete', async (req, reply) => {
+    const body = (req.body ?? {}) as { ids?: unknown; deleteCpr?: unknown }
+    const ids = body.ids
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 500 || !ids.every(Number.isInteger)) {
+      return fail(reply, 400, 'ids 必须是 1–500 个整数')
+    }
+    if (body.deleteCpr !== undefined && typeof body.deleteCpr !== 'boolean') return fail(reply, 400, 'deleteCpr 必须是布尔值')
+    if (runner.currentJobId() !== null) return fail(reply, 409, '任务运行中，暂不能删除账号')
+    try {
+      return ok(await removeAccounts(repo, cpr, ids as number[], body.deleteCpr === true))
+    } catch (e) {
+      return fail(reply, 502, `同步删除 cpr 账号失败，本地账号未删除：${e instanceof Error ? e.message : String(e)}`)
+    }
   })
 
   app.delete('/api/accounts/:id', async (req, reply) => {

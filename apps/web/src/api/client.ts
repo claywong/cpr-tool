@@ -133,7 +133,10 @@ export const api = {
     request<{ added: number; addedIds: number[]; skipped: { line: number; reason: string }[] }>('/api/accounts/import-text', {
       method: 'POST', body: JSON.stringify({ text }),
     }),
-  remove: (id: number) => request<null>(`/api/accounts/${id}`, { method: 'DELETE' }),
+  removeMany: (ids: number[], deleteCpr: boolean) =>
+    request<{ removed: number; cprRemoved: number }>('/api/accounts/delete', {
+      method: 'POST', body: JSON.stringify({ ids, deleteCpr }),
+    }),
   startJob: (body: { accountIds?: number[]; statuses?: string[]; retryCount?: number; workspaceId?: string }) =>
     request<{ jobId: number }>('/api/jobs', { method: 'POST', body: JSON.stringify(body) }),
   latestJob: () => request<Job | null>('/api/jobs/latest'),
