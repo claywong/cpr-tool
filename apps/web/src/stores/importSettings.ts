@@ -1,5 +1,6 @@
 import { reactive } from 'vue'
-import type { ImportSettings } from '../api/client'
+import { api, type ImportSettings } from '../api/client'
+import { confirmDialog } from '../lib/feedback'
 
 /**
  * 导入配置的前端共享状态：已保存的版本，以及编辑中的版本是否有未保存修改。
@@ -21,12 +22,19 @@ export function describeSettings(s: ImportSettings | null): string {
   return `${group} · 代理：${MODE_LABEL[s.proxyMode]}${picked}`
 }
 
+/** 从服务端读取已保存的配置，供不打开「导入配置」页的地方使用。 */
+export async function loadSavedSettings(): Promise<void> {
+  importSettingsState.saved = await api.getSettings().catch(() => importSettingsState.saved)
+}
+
 /** 运行前调用。有未保存修改时让用户确认；返回 false 表示取消运行。 */
-export function confirmRunSettings(): boolean {
+export async function confirmRunSettings(): Promise<boolean> {
   if (!importSettingsState.dirty) return true
-  return confirm(
-    `「导入配置」有未保存的修改。本次运行仍使用已保存的配置：${describeSettings(importSettingsState.saved)}。\n\n继续运行吗？（取消后可先点「保存配置」）`,
-  )
+  return confirmDialog({
+    title: '导入配置有未保存的修改',
+    content: `本次运行仍使用已保存的配置：${describeSettings(importSettingsState.saved)}。继续运行吗？（取消后可先保存配置）`,
+    positiveText: '继续运行',
+  })
 }
 
 /** cpr 账号 status=error 时的 errorReason 中文说明。 */

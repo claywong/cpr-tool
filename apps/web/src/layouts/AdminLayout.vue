@@ -1,0 +1,86 @@
+<script setup lang="ts">
+import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
+import { RouterLink, RouterView, useRoute } from 'vue-router'
+import {
+  NButton, NIcon, NInput, NLayout, NLayoutContent, NLayoutHeader, NLayoutSider, NMenu, NSpace, NTag, NText,
+  type MenuOption,
+} from 'naive-ui'
+import { MoonOutline, SunnyOutline } from '@vicons/ionicons5'
+import { routes } from '../router'
+import { useThemeMode } from '../lib/theme'
+import { appState, locked, startHealthPolling, stopHealthPolling, submitToken } from '../stores/appState'
+import { autoFollowRunningJob } from '../stores/jobFollower'
+
+const route = useRoute()
+const { isDark, toggle } = useThemeMode()
+const collapsed = ref(false)
+const tokenInput = ref('')
+
+// 菜单由路由 meta 生成：按 group 分组，保持路由声明顺序
+const menuOptions = computed<MenuOption[]>(() => {
+  const groups = new Map<string, MenuOption[]>()
+  for (const r of routes) {
+    if (!r.meta) continue
+    const item: MenuOption = {
+      key: r.name as string,
+      label: () => h(RouterLink, { to: { name: r.name as string } }, { default: () => r.meta!.title }),
+      icon: () => h(NIcon, null, { default: () => h(r.meta!.icon) }),
+    }
+    groups.set(r.meta.group, [...(groups.get(r.meta.group) ?? []), item])
+  }
+  return [...groups].map(([label, children]) => ({ type: 'group', key: label, label, children }))
+})
+
+const cpr = computed(() => appState.health?.cpr)
+
+onMounted(() => startHealthPolling())
+onBeforeUnmount(stopHealthPolling)
+autoFollowRunningJob()
+</script>
+
+<template>
+  <n-layout has-sider style="height: 100vh">
+    <n-layout-sider
+      bordered collapse-mode="width" :collapsed-width="64" :width="208" show-trigger="bar"
+      :collapsed="collapsed" :native-scrollbar="false" @update:collapsed="collapsed = $event"
+    >
+      <div class="brand">{{ collapsed ? 'C' : 'cpr-tool' }}</div>
+      <n-menu :value="(route.name as string)" :options="menuOptions" :collapsed="collapsed" :collapsed-width="64" :collapsed-icon-size="20" />
+    </n-layout-sider>
+
+    <n-layout>
+      <n-layout-header bordered class="header">
+        <n-text strong style="font-size: 16px">{{ route.meta.title }}</n-text>
+        <span style="flex: 1" />
+        <n-space align="center" :size="12">
+          <router-link v-if="locked" :to="{ name: 'jobs' }" style="text-decoration: none">
+            <n-tag type="info" round size="small">任务 #{{ appState.health?.runningJobId }} 运行中</n-tag>
+          </router-link>
+          <n-tag v-if="cpr" :type="cpr.ok ? 'success' : 'error'" round size="small" :bordered="false">
+            cpr：{{ cpr.ok ? '已连接' : cpr.message }}
+          </n-tag>
+          <n-button quaternary circle size="small" :title="isDark ? '切换为浅色' : '切换为深色'" @click="toggle">
+            <template #icon><n-icon><component :is="isDark ? SunnyOutline : MoonOutline" /></n-icon></template>
+          </n-button>
+        </n-space>
+      </n-layout-header>
+
+      <n-layout-content class="content" :native-scrollbar="false" content-style="padding: 20px">
+        <div v-if="appState.needToken" class="page" style="max-width: 420px; margin-top: 80px">
+          <n-text strong>需要访问令牌</n-text>
+          <n-input v-model:value="tokenInput" type="password" show-password-on="click" placeholder="TOOL_TOKEN" @keyup.enter="submitToken(tokenInput)" />
+          <n-button type="primary" @click="submitToken(tokenInput)">确定</n-button>
+        </div>
+        <router-view v-else v-slot="{ Component }">
+          <div class="page"><component :is="Component" /></div>
+        </router-view>
+      </n-layout-content>
+    </n-layout>
+  </n-layout>
+</template>
+
+<style scoped>
+.brand { height: 56px; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 18px; letter-spacing: .5px; }
+.header { height: 56px; display: flex; align-items: center; padding: 0 20px; }
+.content { height: calc(100vh - 57px); }
+</style>

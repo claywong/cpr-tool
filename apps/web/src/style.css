@@ -1,36 +1,8 @@
-:root { color-scheme: light dark; font-family: system-ui, -apple-system, 'PingFang SC', sans-serif; }
-body { margin: 0; background: #f5f6f8; color: #1f2328; }
-@media (prefers-color-scheme: dark) { body { background: #16181c; color: #e6e8eb; } .card { background: #1f2227 !important; border-color: #2d3138 !important; } th { background: #252930 !important; } }
-.wrap { max-width: 1100px; margin: 0 auto; padding: 20px; display: grid; gap: 16px; }
-.card { background: #fff; border: 1px solid #e3e6ea; border-radius: 8px; padding: 16px; }
-h1 { font-size: 20px; margin: 0; } h2 { font-size: 15px; margin: 0 0 12px; }
-.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.grow { flex: 1; }
-textarea, input, select { font: inherit; padding: 6px 8px; border: 1px solid #c8ccd2; border-radius: 6px; background: transparent; color: inherit; }
-textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; font-size: 12px; }
-button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid #c8ccd2; background: transparent; color: inherit; cursor: pointer; }
-button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
-button.danger { color: #d1242f; }
-button:disabled { opacity: .5; cursor: not-allowed; }
-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #e3e6ea; }
-th { background: #f0f2f5; }
-.badge { padding: 2px 8px; border-radius: 10px; font-size: 12px; background: #e5e7eb; color: #374151; }
-.badge.imported { background: #d1fae5; color: #065f46; }
-.badge.auth_failed, .badge.import_failed { background: #fee2e2; color: #991b1b; }
-.badge.free_only, .badge.import_unknown { background: #fef3c7; color: #92400e; }
-.badge.authorizing, .badge.importing, .badge.authorized { background: #dbeafe; color: #1e40af; }
-.modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: center; justify-content: center; z-index: 100; }
-.modal { background: #fff; color: #1f2328; border-radius: 10px; padding: 18px 20px; width: min(460px, 92vw); box-shadow: 0 10px 30px rgba(0,0,0,.25); }
-.modal-list { margin: 0 0 10px; padding-left: 18px; max-height: 160px; overflow: auto; }
-.muted { color: #6b7280; font-size: 12px; }
-.log { height: 180px; overflow: auto; background: #0d1117; color: #c9d1d9; padding: 8px; border-radius: 6px; font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; }
-.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
-.dot.ok { background: #16a34a; } .dot.bad { background: #dc2626; }
-.err { color: #d1242f; font-size: 12px; max-width: 360px; }
-.log { margin-top: 8px; }
-summary { cursor: pointer; }
-code { font-size: 12px; background: rgba(127,127,127,.15); padding: 1px 5px; border-radius: 4px; margin: 0 4px; }
-td button { white-space: nowrap; }
-.warn { color: #92400e; font-size: 12px; }
-.tabs button { margin-right: 0; }
+/* 布局之外的少量全局样式；颜色、间距由 Naive UI 主题提供 */
+html, body, #app { height: 100%; margin: 0; }
+body { font-family: system-ui, -apple-system, 'PingFang SC', sans-serif; }
+.page { max-width: 1400px; margin: 0 auto; display: grid; gap: 16px; }
+.muted { opacity: .65; font-size: 12px; }
+.mono { font-family: ui-monospace, monospace; font-size: 12px; }
+.err-text { color: var(--cpr-error, #d03050); font-size: 12px; }
+.page label { display: inline-flex; align-items: center; gap: 8px; }

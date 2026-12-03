@@ -10,7 +10,10 @@
     "test": "echo 'no web tests'"
   },
   "dependencies": {
-    "vue": "^3.5.0"
+    "@vicons/ionicons5": "^0.13.0",
+    "naive-ui": "^2.45.3",
+    "vue": "^3.5.0",
+    "vue-router": "^5.6.0"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.0.0",
