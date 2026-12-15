@@ -9,7 +9,7 @@ export interface PlanMeta {
   planType: PlanType | null
   /** 购买价格，单位为分 */
   priceCents: number | null
-  /** 理论过期时间，ISO 8601（UTC），精确到秒 */
+  /** 理论过期时间，ISO 8601（UTC），精确到小时 */
   expiresAt: string | null
 }
 
@@ -45,8 +45,35 @@ export function parsePlanMeta(raw: unknown): { ok: true; value: PlanMeta } | { o
   if (expiresAt !== undefined && expiresAt !== null && expiresAt !== '') {
     const t = typeof expiresAt === 'string' ? new Date(expiresAt) : new Date(NaN)
     if (Number.isNaN(t.getTime())) return { ok: false, error: '理论过期时间格式不正确' }
-    t.setMilliseconds(0)
+    t.setMinutes(0, 0, 0) // 只精确到小时
     expires = t.toISOString()
   }
   return { ok: true, value: { planType: plan, priceCents, expiresAt: expires } }
+}
+
+/** 部分更新：键存在表示修改，值为 null 表示清空；键不存在表示保持不变。 */
+export type PlanPatch = Partial<PlanMeta>
+
+const PATCH_KEYS = [
+  ['planType', 'planType'],
+  ['price', 'priceCents'],
+  ['expiresAt', 'expiresAt'],
+] as const
+
+export function parsePlanPatch(raw: unknown): { ok: true; value: PlanPatch } | { ok: false; error: string } {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { ok: false, error: 'plan 必须是对象' }
+  const input = raw as Record<string, unknown>
+  const value: Record<string, unknown> = {}
+  for (const [inKey, outKey] of PATCH_KEYS) {
+    if (!(inKey in input)) continue
+    if (input[inKey] === null) {
+      value[outKey] = null
+      continue
+    }
+    const one = parsePlanMeta({ [inKey]: input[inKey] })
+    if (!one.ok) return one
+    value[outKey] = one.value[outKey]
+  }
+  if (Object.keys(value).length === 0) return { ok: false, error: 'plan 至少要包含 planType、price、expiresAt 之一' }
+  return { ok: true, value: value as PlanPatch }
 }

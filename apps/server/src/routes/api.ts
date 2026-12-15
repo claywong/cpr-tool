@@ -3,7 +3,7 @@ import type { Sub2apiClient } from '../clients/sub2api-client'
 import { ACCOUNT_STATUSES, type AccountStatus, type Repository } from '../db/repository'
 import { removeAccounts } from '../services/account-removal'
 import { parseAccountLines } from '../lib/parse-accounts'
-import { parsePlanMeta } from '../lib/plan-meta'
+import { parsePlanMeta, parsePlanPatch } from '../lib/plan-meta'
 import { SettingsError, type ImportSettingsService } from '../services/import-settings'
 import { JobAlreadyRunningError, NothingToRunError, type JobEvent, type JobRunner } from '../services/job-runner'
 
@@ -118,6 +118,18 @@ export function registerApi(app: FastifyInstance, { repo, sub2api, runner, impor
       ...duplicates.map((email) => ({ line: 0, reason: `账号已存在：${email}` })),
     ]
     return ok({ added, addedIds, skipped })
+  })
+
+  /** 批量修改本地账号的购买信息。plan 里存在的键才修改，值为 null 表示清空。 */
+  app.patch('/api/accounts/plan', async (req, reply) => {
+    const body = (req.body ?? {}) as { ids?: unknown; plan?: unknown }
+    const ids = body.ids
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 500 || !ids.every(Number.isInteger)) {
+      return fail(reply, 400, 'ids 必须是 1–500 个整数')
+    }
+    const patch = parsePlanPatch(body.plan)
+    if (!patch.ok) return fail(reply, 400, patch.error)
+    return ok({ updated: repo.updatePlan(ids as number[], patch.value) })
   })
 
   /** 删除 sub2api 中的账号（单个或多个，不可恢复）。ids 是 sub2api 账号 ID。任务运行中不允许。 */

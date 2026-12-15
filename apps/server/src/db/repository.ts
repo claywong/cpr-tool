@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { FieldCrypto } from './crypto'
 import type { ParsedAccount } from '../lib/parse-accounts'
-import { EMPTY_PLAN_META, type PlanMeta, type PlanType } from '../lib/plan-meta'
+import { EMPTY_PLAN_META, type PlanMeta, type PlanPatch, type PlanType } from '../lib/plan-meta'
 
 /**
  * SQLite 存储：账号与运行任务。机密字段经 FieldCrypto 加密。
@@ -231,6 +231,21 @@ export class Repository {
       }
     })()
     return { added, addedIds, duplicates }
+  }
+
+  /** 批量修改购买信息：patch 里存在的字段才更新。返回实际存在并被更新的账号数。 */
+  updatePlan(ids: number[], patch: PlanPatch): number {
+    const columns: [keyof PlanPatch, string][] = [['planType', 'plan_type'], ['priceCents', 'price_cents'], ['expiresAt', 'expires_at']]
+    const sets = columns.filter(([k]) => k in patch)
+    if (sets.length === 0 || ids.length === 0) return 0
+    const sql = `UPDATE accounts SET ${sets.map(([, c]) => `${c} = ?`).join(', ')}, updated_at = ? WHERE id = ?`
+    const stmt = this.db.prepare(sql)
+    const values = sets.map(([k]) => patch[k] ?? null)
+    let changed = 0
+    this.db.transaction(() => {
+      for (const id of ids) changed += stmt.run(...values, now(), id).changes
+    })()
+    return changed
   }
 
   list(opts: { status?: AccountStatus; search?: string; page?: number; pageSize?: number }): {

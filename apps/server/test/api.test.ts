@@ -202,13 +202,13 @@ describe('API：sub2api 账号与本地账号对照、重新导入', () => {
     expect(again.data.skipped).toHaveLength(1)
   })
 
-  it('import-text 带购买信息：本批账号保存套餐、价格（分）与精确到秒的过期时间', async () => {
+  it('import-text 带购买信息：本批账号保存套餐、价格（分）与精确到小时的过期时间', async () => {
     const plan = { planType: 'pro100', price: 19.9, expiresAt: '2027-01-15T10:30:45.678Z' }
     await json('POST', '/api/accounts/import-text', { text: 'a@example.com----p----M\nb@example.com----p----M', plan })
     await json('POST', '/api/accounts/import-text', { text: 'c@example.com----p----M' })
     const items = (await json('GET', '/api/accounts')).data.items as { email: string }[]
     const byEmail = Object.fromEntries(items.map((i) => [i.email, i]))
-    const expected = { planType: 'pro100', priceCents: 1990, expiresAt: '2027-01-15T10:30:45.000Z' }
+    const expected = { planType: 'pro100', priceCents: 1990, expiresAt: '2027-01-15T10:00:00.000Z' }
     expect(byEmail['a@example.com']).toMatchObject(expected)
     expect(byEmail['b@example.com']).toMatchObject(expected)
     expect(byEmail['c@example.com']).toMatchObject({ planType: null, priceCents: null, expiresAt: null })
@@ -228,6 +228,50 @@ describe('API：sub2api 账号与本地账号对照、重新导入', () => {
     expect(res.statusCode).toBe(400)
     expect(res.json().message).toContain(hint)
     expect((await json('GET', '/api/accounts')).data.total).toBe(0)
+  })
+
+  describe('PATCH /api/accounts/plan', () => {
+    const patch = async (payload: unknown) => {
+      const res = await built.app.inject({ method: 'PATCH', url: '/api/accounts/plan', payload: payload as object })
+      return { status: res.statusCode, body: res.json() }
+    }
+    const byEmail = async () =>
+      Object.fromEntries(
+        ((await json('GET', '/api/accounts')).data.items as { email: string; expiresAt: string | null }[]).map((i) => [i.email, i]),
+      )
+
+    beforeEach(async () => {
+      await json('POST', '/api/accounts/import-text', {
+        text: 'a@example.com----p----M\nb@example.com----p----M',
+        plan: { planType: 'plus', price: 10, expiresAt: '2027-01-01T08:00:00Z' },
+      })
+    })
+
+    it('只更新传入的键，其余保持不变；null 清空该项', async () => {
+      const r = await patch({ ids: [1], plan: { planType: 'pro200', expiresAt: null } })
+      expect(r.status).toBe(200)
+      expect(r.body.data).toEqual({ updated: 1 })
+      const all = await byEmail()
+      expect(all['a@example.com']).toMatchObject({ planType: 'pro200', priceCents: 1000, expiresAt: null })
+      expect(all['b@example.com']).toMatchObject({ planType: 'plus', priceCents: 1000, expiresAt: '2027-01-01T08:00:00.000Z' })
+    })
+
+    it('过期时间取整到小时；不存在的账号 ID 不计入 updated', async () => {
+      const r = await patch({ ids: [1, 2, 999], plan: { expiresAt: '2027-02-03T10:45:00Z' } })
+      expect(r.body.data).toEqual({ updated: 2 })
+      expect((await byEmail())['a@example.com'].expiresAt).toBe('2027-02-03T10:00:00.000Z')
+    })
+
+    it.each([
+      [{ ids: [], plan: { price: 1 } }],
+      [{ ids: [1], plan: {} }],
+      [{ ids: [1], plan: { planType: 'gold' } }],
+      [{ ids: [1], plan: { price: -5 } }],
+      [{ ids: [1] }],
+    ])('非法请求 %j 返回 400 且数据不变', async (payload) => {
+      expect((await patch(payload)).status).toBe(400)
+      expect((await byEmail())['a@example.com']).toMatchObject({ planType: 'plus', priceCents: 1000 })
+    })
   })
 
   it('启动任务：不带参数运行待处理账号；对已导入账号再次运行只更新凭据，不新建账号', async () => {
