@@ -25,8 +25,8 @@ export const routes: RouteRecordRaw[] = [
     meta: { title: '本地账号', group: '账号', icon: PeopleOutline },
   },
   {
-    path: '/cpr', name: 'cpr', component: () => import('../pages/CprAccountsPage.vue'),
-    meta: { title: 'cpr 账号', group: '账号', icon: ServerOutline },
+    path: '/sub2api', name: 'sub2api', component: () => import('../pages/Sub2apiAccountsPage.vue'),
+    meta: { title: 'sub2api 账号', group: '账号', icon: ServerOutline },
   },
   {
     path: '/jobs', name: 'jobs', component: () => import('../pages/JobsPage.vue'),

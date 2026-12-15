@@ -78,10 +78,10 @@ async function run(ids: number[], confirmText?: string) {
 function runChecked() {
   const chosen = items.value.filter((a) => checked.value.includes(a.id))
   const done = chosen.filter((a) => a.status === 'imported').length
-  void run(chosen.map((a) => a.id), done ? `选中的 ${chosen.length} 个账号里有 ${done} 个已导入，会重新授权并更新 cpr。继续？` : undefined)
+  void run(chosen.map((a) => a.id), done ? `选中的 ${chosen.length} 个账号里有 ${done} 个已导入，会重新授权并更新 sub2api。继续？` : undefined)
 }
 const runOne = (a: Account) =>
-  run([a.id], a.status === 'imported' ? `${a.email} 已导入过，将重新授权并更新 cpr。继续？` : undefined)
+  run([a.id], a.status === 'imported' ? `${a.email} 已导入过，将重新授权并更新 sub2api。继续？` : undefined)
 const runLabel = (a: Account) => (a.status === 'pending' ? '运行' : a.status === 'imported' ? '重新导入' : '重试')
 
 function onDeleted() {
@@ -102,7 +102,6 @@ const columns = computed<DataTableColumns<Account>>(() => [
     title: '最近错误', key: 'error', minWidth: 240,
     render: (a) => h('div', null, [
       a.error ? h('div', { class: 'err-text' }, a.error) : null,
-      a.warning ? h('div', { style: 'color:#f0a020;font-size:12px' }, `⚠ ${a.warning}`) : null,
     ]),
   },
   {
@@ -110,7 +109,7 @@ const columns = computed<DataTableColumns<Account>>(() => [
     render: (a) => h(NSpace, { size: 6, wrap: false }, {
       default: () => [
         h(NButton, { size: 'small', disabled: locked.value, onClick: () => runOne(a) }, { default: () => runLabel(a) }),
-        h(NButton, { size: 'small', type: 'error', secondary: true, disabled: locked.value, onClick: () => { pendingDelete.value = [a] } }, { default: () => '删除' }),
+        h(NButton, { size: 'small', type: 'error', secondary: true, onClick: () => { pendingDelete.value = [a] } }, { default: () => '删除' }),
       ],
     }),
   },
@@ -133,7 +132,7 @@ onBeforeUnmount(() => { window.clearInterval(poll); window.clearTimeout(searchTi
       <n-select :value="query.status" :options="statusOptions" style="width: 200px" @update:value="setQuery({ status: $event, page: undefined })" />
       <n-input v-model:value="searchInput" placeholder="搜索邮箱" clearable style="width: 240px" />
       <n-button type="primary" secondary :disabled="locked || !checked.length" @click="runChecked">运行选中（{{ checked.length }}）</n-button>
-      <n-button type="error" secondary :disabled="locked || !checked.length" @click="pendingDelete = items.filter((a) => checked.includes(a.id))">
+      <n-button type="error" secondary :disabled="!checked.length" @click="pendingDelete = items.filter((a) => checked.includes(a.id))">
         删除选中（{{ checked.length }}）
       </n-button>
     </n-space>

@@ -31,7 +31,7 @@ const menuOptions = computed<MenuOption[]>(() => {
   return [...groups].map(([label, children]) => ({ type: 'group', key: label, label, children }))
 })
 
-const cpr = computed(() => appState.health?.cpr)
+const sub2api = computed(() => appState.health?.sub2api)
 
 onMounted(() => startHealthPolling())
 onBeforeUnmount(stopHealthPolling)
@@ -56,8 +56,8 @@ autoFollowRunningJob()
           <router-link v-if="locked" :to="{ name: 'jobs' }" style="text-decoration: none">
             <n-tag type="info" round size="small">任务 #{{ appState.health?.runningJobId }} 运行中</n-tag>
           </router-link>
-          <n-tag v-if="cpr" :type="cpr.ok ? 'success' : 'error'" round size="small" :bordered="false">
-            cpr：{{ cpr.ok ? '已连接' : cpr.message }}
+          <n-tag v-if="sub2api" :type="sub2api.ok ? 'success' : 'error'" round size="small" :bordered="false">
+            sub2api：{{ sub2api.ok ? '已连接' : sub2api.message }}
           </n-tag>
           <n-button quaternary circle size="small" :title="isDark ? '切换为浅色' : '切换为深色'" @click="toggle">
             <template #icon><n-icon><component :is="isDark ? SunnyOutline : MoonOutline" /></n-icon></template>

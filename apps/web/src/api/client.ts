@@ -1,4 +1,4 @@
-/** 后端接口封装。沿用 cpr 的信封 { code, message, data }。 */
+/** 后端接口封装。沿用 sub2api 管理接口的信封风格 { code, message, data }。 */
 export type AccountStatus =
   | 'pending' | 'authorizing' | 'authorized' | 'importing' | 'imported'
   | 'auth_failed' | 'import_failed' | 'import_unknown' | 'free_only'
@@ -10,19 +10,26 @@ export interface Account {
   error: string | null
   attempts: number
   hasRt: boolean
-  warning: string | null
-  upstreamAccountId: string | null
+  /** sub2api 中该邮箱的账号 ID（每个工作空间一条），逗号分隔 */
+  sub2apiAccountIds: string | null
   updatedAt: string
 }
 
 export interface Health {
   version: string
-  cpr: { ok: boolean; message: string }
+  sub2api: { ok: boolean; message: string }
   counts: Record<string, number>
   runningJobId: number | null
 }
 
-export interface CprAccount {
+export interface Sub2apiDegradation {
+  percent: number | null
+  samples: number
+  paused: boolean
+  planEnabled: boolean
+}
+
+export interface Sub2apiAccount {
   id: string
   email: string | null
   name: string
@@ -31,9 +38,16 @@ export interface CprAccount {
   errorReason: string | null
   upstreamAccountId: string | null
   planType: string
+  outboundProxyId: string | null
   enabled: boolean
+  schedulable: boolean
+  priority: number | null
+  concurrency: number | null
+  currentConcurrency: number | null
   hasRefreshToken: boolean
   addedAt: string
+  /** 降智检测情况；查询失败时为 null */
+  degradation: Sub2apiDegradation | null
   /** 邮箱能对上本地账号时才有值 */
   localAccountId: number | null
   localStatus: AccountStatus | null
@@ -44,17 +58,15 @@ export interface PageMeta { page: number; pageSize: number; total: number; total
 export type ProxyMode = 'none' | 'fixed' | 'rotate' | 'least_used'
 export interface ImportSettings {
   groupIds: string[]
-  enabled: boolean
-  weight: number
   concurrencyLimit: number | null
+  priority: number | null
   proxyMode: ProxyMode
   proxyIds: string[]
-  pinWorkspace: boolean
   cleanupFree: boolean
   reuseProxy: boolean
 }
-export interface CprGroup { id: string; name: string; enabled: boolean; color: string }
-export interface CprProxy { id: string; name: string; endpoint: string; enabled: boolean; accountCount: number }
+export interface Sub2apiGroup { id: string; name: string; enabled: boolean; platform: string }
+export interface Sub2apiProxy { id: string; name: string; endpoint: string; enabled: boolean; accountCount: number }
 
 export interface GuardSettings {
   enabled: boolean
@@ -66,7 +78,7 @@ export interface GuardSettings {
 }
 export interface GuardCandidate {
   email: string
-  cprAccountId: string
+  sub2apiAccountId: string
   status: string
   reason: string | null
   localAccountId: number | null
@@ -118,14 +130,16 @@ export const api = {
     Object.entries(q).forEach(([k, v]) => v !== undefined && v !== '' && p.set(k, String(v)))
     return request<{ items: Account[]; total: number; counts: Record<string, number> }>(`/api/accounts?${p}`)
   },
-  cprAccounts: (q: { search?: string; page?: number; pageSize?: number }) => {
+  sub2apiAccounts: (q: { search?: string; page?: number; pageSize?: number; sortBy?: 'priority' | 'created_at'; sortOrder?: 'asc' | 'desc' }) => {
     const p = new URLSearchParams()
     Object.entries(q).forEach(([k, v]) => v !== undefined && v !== '' && p.set(k, String(v)))
-    return request<{ items: CprAccount[]; page: PageMeta }>(`/api/cpr/accounts?${p}`)
+    return request<{ items: Sub2apiAccount[]; page: PageMeta }>(`/api/sub2api/accounts?${p}`)
   },
+  deleteSub2apiAccounts: (ids: string[]) =>
+    request<{ deleted: number }>('/api/sub2api/accounts/delete', { method: 'POST', body: JSON.stringify({ ids }) }),
   getSettings: () => request<ImportSettings>('/api/settings'),
   saveSettings: (s: ImportSettings) => request<ImportSettings>('/api/settings', { method: 'PUT', body: JSON.stringify(s) }),
-  cprOptions: () => request<{ groups: CprGroup[]; proxies: CprProxy[] }>('/api/cpr/options'),
+  sub2apiOptions: () => request<{ groups: Sub2apiGroup[]; proxies: Sub2apiProxy[] }>('/api/sub2api/options'),
   guard: () => request<GuardInfo>('/api/guard'),
   saveGuard: (g: GuardSettings) => request<GuardSettings>('/api/guard', { method: 'PUT', body: JSON.stringify(g) }),
   guardCheck: () => request<GuardTick>('/api/guard/check', { method: 'POST' }),
@@ -133,11 +147,11 @@ export const api = {
     request<{ added: number; addedIds: number[]; skipped: { line: number; reason: string }[] }>('/api/accounts/import-text', {
       method: 'POST', body: JSON.stringify({ text }),
     }),
-  removeMany: (ids: number[], deleteCpr: boolean) =>
-    request<{ removed: number; cprRemoved: number }>('/api/accounts/delete', {
-      method: 'POST', body: JSON.stringify({ ids, deleteCpr }),
+  removeMany: (ids: number[], deleteRemote: boolean) =>
+    request<{ removed: number; sub2apiRemoved: number }>('/api/accounts/delete', {
+      method: 'POST', body: JSON.stringify({ ids, deleteRemote }),
     }),
-  startJob: (body: { accountIds?: number[]; statuses?: string[]; retryCount?: number; workspaceId?: string }) =>
+  startJob: (body: { accountIds?: number[]; statuses?: string[] }) =>
     request<{ jobId: number }>('/api/jobs', { method: 'POST', body: JSON.stringify(body) }),
   latestJob: () => request<Job | null>('/api/jobs/latest'),
   stopJob: (id: number) => request<null>(`/api/jobs/${id}/stop`, { method: 'POST' }),

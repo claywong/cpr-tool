@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import { computed, h, ref } from 'vue'
-import { NAlert, NButton, NCard, NDataTable, NInputNumber, NInput, NLog, NSpace, NTag, type DataTableColumns } from 'naive-ui'
+import { NAlert, NButton, NCard, NDataTable, NLog, NSpace, NTag, type DataTableColumns } from 'naive-ui'
 import type { JobItem } from '../api/client'
 import { notify } from '../lib/feedback'
 import { ACCOUNT_STATUS_LABEL, ACCOUNT_STATUS_TAG } from '../lib/status'
 import { confirmRunSettings } from '../stores/importSettings'
 import { follower, startJob, stopCurrentJob } from '../stores/jobFollower'
 
-const retryCount = ref(0)
-const workspaceId = ref('')
 
 const job = computed(() => follower.job)
 const running = computed(() => job.value?.status === 'running')
@@ -22,7 +20,7 @@ const jobText = computed(() => {
 async function start() {
   if (!(await confirmRunSettings())) return
   try {
-    await startJob({ retryCount: retryCount.value, workspaceId: workspaceId.value || undefined })
+    await startJob({})
   } catch (e) {
     notify.error((e as Error).message)
   }
@@ -49,8 +47,6 @@ const columns: DataTableColumns<JobItem> = [
 <template>
   <n-card title="运行">
     <n-space align="center" :size="16">
-      <label>授权失败自动重试 <n-input-number v-model:value="retryCount" :min="0" :max="3" style="width: 110px" /></label>
-      <label>Team 空间 ID（可留空）<n-input v-model:value="workspaceId" style="width: 260px" /></label>
       <n-button type="primary" :disabled="running" @click="start">开始运行</n-button>
       <n-button type="error" secondary :disabled="!running" @click="stop">停止后续批次</n-button>
     </n-space>

@@ -1,3 +1,8 @@
+/* 数据表排序列不加背景色：把「排序列」的背景变量改回普通单元格 / 表头颜色 */
+div.n-data-table {
+  --n-merged-th-color-sorting: var(--n-th-color);
+  --n-merged-td-color-sorting: var(--n-td-color);
+}
 /* 布局之外的少量全局样式；颜色、间距由 Naive UI 主题提供 */
 html, body, #app { height: 100%; margin: 0; }
 body { font-family: system-ui, -apple-system, 'PingFang SC', sans-serif; }

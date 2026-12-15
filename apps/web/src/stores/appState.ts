@@ -2,7 +2,7 @@ import { computed, reactive } from 'vue'
 import { ApiError, api, setToken, type Health } from '../api/client'
 
 /**
- * 全站共享状态：cpr 连接与运行中任务（health）、令牌是否缺失、数据版本号。
+ * 全站共享状态：sub2api 连接与运行中任务（health）、令牌是否缺失、数据版本号。
  * 页面监听 `appState.version` 刷新自己的数据；任何改动数据的操作调用 `bump()`。
  *
  * @author wangzhong

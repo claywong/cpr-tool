@@ -3,22 +3,22 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import {
   NAlert, NButton, NCard, NCheckbox, NCheckboxGroup, NInput, NInputNumber, NRadio, NRadioButton, NRadioGroup, NScrollbar,
-  NSpace, NSwitch, NTag,
+  NSpace, NTag,
 } from 'naive-ui'
-import { api, type CprGroup, type CprProxy, type ImportSettings, type ProxyMode } from '../api/client'
+import { api, type Sub2apiGroup, type Sub2apiProxy, type ImportSettings, type ProxyMode } from '../api/client'
 import { confirmDialog, notify } from '../lib/feedback'
 import { appState, locked } from '../stores/appState'
 import { describeSettings, importSettingsState } from '../stores/importSettings'
 
 const settings = ref<ImportSettings | null>(null)
-const groups = ref<CprGroup[]>([])
-const proxies = ref<CprProxy[]>([])
+const groups = ref<Sub2apiGroup[]>([])
+const proxies = ref<Sub2apiProxy[]>([])
 const filter = ref('')
 const loadError = ref('')
 const saving = ref(false)
 
 const MODES: { value: ProxyMode; label: string; hint: string }[] = [
-  { value: 'none', label: '不指定', hint: '使用 cpr 默认出口' },
+  { value: 'none', label: '不指定', hint: '新建的账号不绑定代理，由 sub2api 默认出口访问上游' },
   { value: 'fixed', label: '固定一个', hint: '所有账号绑定同一个代理' },
   { value: 'rotate', label: '轮换', hint: '在所选代理间按顺序循环；不选则在全部启用代理间轮换' },
   { value: 'least_used', label: '最少使用', hint: '每次选启用且已绑定账号数最少的代理（从所选里选，不选则从全部启用代理里选）' },
@@ -29,7 +29,6 @@ const shownProxies = computed(() => {
   return proxies.value.filter((p) => !q || p.name.toLowerCase().includes(q) || p.endpoint.toLowerCase().includes(q) || p.id.includes(q))
 })
 const needPick = computed(() => settings.value != null && settings.value.proxyMode !== 'none')
-const noGroup = computed(() => !settings.value?.groupIds.length)
 const dirty = computed(
   () => !!settings.value && !!importSettingsState.saved && JSON.stringify(settings.value) !== JSON.stringify(importSettingsState.saved),
 )
@@ -46,11 +45,11 @@ async function load() {
     return
   }
   try {
-    const o = await api.cprOptions()
+    const o = await api.sub2apiOptions()
     groups.value = o.groups
     proxies.value = o.proxies
   } catch (e) {
-    loadError.value = `加载 cpr 选项失败：${(e as Error).message}`
+    loadError.value = `加载 sub2api 选项失败：${(e as Error).message}`
   }
 }
 
@@ -76,6 +75,10 @@ async function save() {
 const concurrency = computed({
   get: () => settings.value?.concurrencyLimit ?? null,
   set: (v: number | null) => { if (settings.value) settings.value.concurrencyLimit = v },
+})
+const priority = computed({
+  get: () => settings.value?.priority ?? null,
+  set: (v: number | null) => { if (settings.value) settings.value.priority = v },
 })
 
 // 运行按钮据此提醒「运行用的是已保存配置」；离开页面后草稿丢失，标记必须清掉
@@ -103,20 +106,20 @@ onMounted(load)
           </n-space>
         </n-checkbox-group>
       </n-space>
-      <span v-else class="muted">cpr 中没有分组</span>
-      <p class="muted">不选分组：新账号不分组，权重、并发、启用使用 cpr 默认值（下面三项不生效，因为 cpr 要求它们与分组一起提交）。</p>
-      <n-space align="center" :size="20" :style="{ opacity: noGroup ? 0.5 : 1 }">
-        <label><n-switch v-model:value="settings.enabled" :disabled="noGroup" /> 导入后启用</label>
-        <label>权重 <n-input-number v-model:value="settings.weight" :min="1" :max="100" :disabled="noGroup" style="width: 110px" /></label>
-        <label>并发上限 <n-input-number v-model:value="concurrency" :min="1" clearable placeholder="继承" :disabled="noGroup" style="width: 120px" /></label>
+      <span v-else class="muted">sub2api 中没有 openai 分组</span>
+      <p class="muted">不选分组：新建的账号不加入任何分组。已有账号（同邮箱、同工作空间）只更新凭据，不改分组。</p>
+      <n-space align="center" :size="20">
+        <label>并发上限 <n-input-number v-model:value="concurrency" :min="1" clearable placeholder="沿用转换站" style="width: 140px" /></label>
+        <label>优先级 <n-input-number v-model:value="priority" :min="1" clearable placeholder="沿用转换站" style="width: 140px" /></label>
       </n-space>
+      <p class="muted" style="margin-bottom: 0">留空表示沿用转换站导出的值。只对本次新建的账号生效。</p>
     </n-card>
 
     <n-card title="出口代理（IP）">
-      <n-checkbox v-model:checked="settings.reuseProxy">账号在 cpr 里已有出口代理时，复用它</n-checkbox>
+      <n-checkbox v-model:checked="settings.reuseProxy">同邮箱在 sub2api 里已有账号并绑定了代理时，复用它</n-checkbox>
       <p class="muted">
-        按邮箱在 cpr 中查找已有账号（含旧的 free 账号）。找到已绑定且仍启用的代理就直接使用，不再按下面的策略选，也不推进轮换。
-        代理已停用或已不存在时，改按下面的策略选。首次导入的账号没有已有代理，按策略选。
+        按邮箱在 sub2api 中查找已有账号。找到已绑定且仍启用的代理，新建的账号就沿用它，不再按下面的策略选，也不推进轮换。
+        代理已停用或已不存在时，改按下面的策略选。首次导入的邮箱没有已有代理，按策略选。已有账号更新凭据时，代理保持不变。
       </p>
       <n-radio-group v-model:value="settings.proxyMode">
         <n-radio-button v-for="m in MODES" :key="m.value" :value="m.value" :label="m.label" :title="m.hint" />
@@ -147,18 +150,12 @@ onMounted(load)
       </template>
     </n-card>
 
-    <n-card title="工作空间与清理">
-      <n-checkbox v-model:checked="settings.pinWorkspace">重新导入时固定工作空间</n-checkbox>
-      <p class="muted">
-        账号属于多个工作空间（个人、Team）时，两次授权可能选中不同空间，cpr 会当作两个账号而重复。
-        开启后，重新导入会把上次记录的空间 ID 传给授权站。守护的自动模式要求开启本项。
-        首次导入没有记录，不受影响。（该做法尚未用真实账号验证）
-      </p>
-      <n-checkbox v-model:checked="settings.cleanupFree">导入后自动清理 free 账号</n-checkbox>
+    <n-card title="free 空间">
+      <n-checkbox v-model:checked="settings.cleanupFree">导入时丢弃 free 空间的账号</n-checkbox>
       <p class="muted" style="margin-bottom: 0">
-        导入成功后读取 cpr 中同邮箱的账号：新账号是 free 时，从 cpr 删除它，本地状态记为「仅 free，未导入」；
-        新账号不是 free 时，删除同邮箱的 free 账号。删除不可恢复。只处理本次导入的邮箱，不清理历史数据。
-        无法确定新账号是哪一条时不删除。
+        转换站会为一个邮箱导出每个工作空间的账号。开启后，计划类型为 free 的账号不导入 sub2api。
+        一个邮箱的全部空间都是 free 时，不导入任何账号，本地状态记为「仅 free，未导入」。
+        不会删除 sub2api 中已有的账号。
       </p>
     </n-card>
 
