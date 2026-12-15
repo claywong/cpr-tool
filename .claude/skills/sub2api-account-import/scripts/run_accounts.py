@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把账号文本导入 cpr-tool、启动一次运行并等待结束，输出结果摘要。
+"""把账号文本导入 cpr-tool、启动一次运行（转换站授权 → 导入 sub2api）并等待结束，输出结果摘要。
 
 用法：
   printf '%s\n' '邮箱----密码----MFA密钥' | python3 run_accounts.py          # 导入新账号并运行
@@ -46,7 +46,7 @@ def call(method, path, body=None):
 
 def show_status():
     h = call("GET", "/api/health")
-    print(f"cpr 连通：{'是' if h['cpr']['ok'] else '否（' + h['cpr']['message'] + '）'}")
+    print(f"sub2api 连通：{'是' if h['sub2api']['ok'] else '否（' + h['sub2api']['message'] + '）'}")
     print("账号状态统计：", json.dumps(h["counts"], ensure_ascii=False))
 
 
@@ -54,7 +54,6 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--no-import", action="store_true", help="不读 stdin，只运行库中待处理账号")
     ap.add_argument("--status", action="store_true", help="只显示状态统计")
-    ap.add_argument("--retry-count", type=int, default=0, help="授权站失败自动重试次数 0–3")
     ap.add_argument("--timeout", type=int, default=1500, help="最长等待秒数，默认 1500")
     args = ap.parse_args()
 
@@ -62,8 +61,8 @@ def main():
         return show_status()
 
     h = call("GET", "/api/health")
-    if not h["cpr"]["ok"]:
-        sys.exit(f"cpr 不可用：{h['cpr']['message']}。检查 .env 的 cpr_url 和 cpr_adminkey。")
+    if not h["sub2api"]["ok"]:
+        sys.exit(f"sub2api 不可用：{h['sub2api']['message']}。检查 .env 的 sub2api_url 和 sub2api_adminkey。")
 
     if not args.no_import:
         text = sys.stdin.read()
@@ -74,8 +73,8 @@ def main():
         for s in r["skipped"]:
             print(f"  - {'第 %d 行：' % s['line'] if s['line'] else ''}{s['reason']}")
 
-    job = call("POST", "/api/jobs", {"retryCount": args.retry_count})["jobId"]
-    print(f"任务 #{job} 已启动（授权站处理账号通常需要数分钟）")
+    job = call("POST", "/api/jobs", {})["jobId"]
+    print(f"任务 #{job} 已启动（转换站授权账号通常需要数分钟）")
 
     deadline = time.time() + args.timeout
     while time.time() < deadline:
