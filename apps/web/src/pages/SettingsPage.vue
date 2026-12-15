@@ -100,6 +100,18 @@ onMounted(load)
   <n-alert v-if="loadError" type="error" :show-icon="false">{{ loadError }}</n-alert>
 
   <template v-if="settings">
+    <n-card title="登录通道">
+      <n-radio-group v-model:value="settings.authProvider">
+        <n-radio-button value="convert" label="转换站（协议登录）" />
+        <n-radio-button value="session" label="Session Studio（失效重登）" />
+      </n-radio-group>
+      <p class="muted" style="margin-bottom: 0">
+        转换站：用 sub2api 里的 <code>ws_</code> 代理登录，一个邮箱导出全部工作空间。
+        Session Studio：用站点自己的出口登录，不使用代理池；一次登录只得到一个工作空间；需要邮箱验证码或手机验证的账号会失败。
+        保存后，下一批账号起生效。
+      </p>
+    </n-card>
+
     <n-card title="导入到哪些分组">
       <n-space v-if="groups.length" vertical>
         <n-checkbox-group v-model:value="settings.groupIds">

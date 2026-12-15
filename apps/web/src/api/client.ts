@@ -73,6 +73,7 @@ export interface ImportSettings {
   concurrencyLimit: number | null
   priority: number | null
   rateMultiplier: number | null
+  authProvider: 'convert' | 'session'
   proxyMode: ProxyMode
   proxyIds: string[]
   cleanupFree: boolean

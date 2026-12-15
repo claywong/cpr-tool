@@ -19,7 +19,8 @@ export function describeSettings(s: ImportSettings | null): string {
   if (!s) return '未加载'
   const group = s.groupIds.length ? `分组 ${s.groupIds.length} 个` : '不分组'
   const picked = s.proxyMode !== 'none' && s.proxyIds.length ? `（${s.proxyIds.length} 个）` : ''
-  return `${group} · 代理：${MODE_LABEL[s.proxyMode]}${picked}`
+  const login = s.authProvider === 'session' ? 'Session Studio' : '转换站'
+  return `${group} · 登录：${login} · 代理：${MODE_LABEL[s.proxyMode]}${picked}`
 }
 
 /** 从服务端读取已保存的配置，供不打开「导入配置」页的地方使用。 */
