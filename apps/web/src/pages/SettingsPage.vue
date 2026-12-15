@@ -76,6 +76,10 @@ const concurrency = computed({
   get: () => settings.value?.concurrencyLimit ?? null,
   set: (v: number | null) => { if (settings.value) settings.value.concurrencyLimit = v },
 })
+const rateMultiplier = computed({
+  get: () => settings.value?.rateMultiplier ?? null,
+  set: (v: number | null) => { if (settings.value) settings.value.rateMultiplier = v },
+})
 const priority = computed({
   get: () => settings.value?.priority ?? null,
   set: (v: number | null) => { if (settings.value) settings.value.priority = v },
@@ -111,8 +115,9 @@ onMounted(load)
       <n-space align="center" :size="20">
         <label>并发上限 <n-input-number v-model:value="concurrency" :min="1" clearable placeholder="沿用转换站" style="width: 140px" /></label>
         <label>优先级 <n-input-number v-model:value="priority" :min="1" clearable placeholder="沿用转换站" style="width: 140px" /></label>
+        <label>账号倍率 <n-input-number v-model:value="rateMultiplier" :min="0" :step="0.1" clearable placeholder="沿用转换站" style="width: 140px" /></label>
       </n-space>
-      <p class="muted" style="margin-bottom: 0">留空表示沿用转换站导出的值。只对本次新建的账号生效。</p>
+      <p class="muted" style="margin-bottom: 0">留空表示沿用转换站导出的值。并发上限、优先级、账号倍率只对本次新建的账号生效。每次导入后，账号的模型白名单都会改成上游支持的全部模型。</p>
     </n-card>
 
     <n-card title="出口代理（IP）">
