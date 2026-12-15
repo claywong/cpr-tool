@@ -137,17 +137,22 @@ export class JobRunner extends EventEmitter {
     const byEmail = new Map(batch.map((s) => [s.email.toLowerCase(), s]))
     const secrets = batch.flatMap((s) => [s.password, s.mfaSecret])
 
-    // 每批运行前现拉 ws_ 代理做登录代理池；拉不到时不退回默认出口，整批失败
-    let proxyPool: string[]
-    try {
-      const proxies = await this.sub2api.listProxiesWithAuth(LOGIN_PROXY_PREFIX)
-      if (proxies.length === 0) throw new Error(`sub2api 中没有启用的 ${LOGIN_PROXY_PREFIX} 代理`)
-      proxyPool = proxies.map((p) => p.url)
-      this.log(jobId, `登录代理池：${proxies.map((p) => p.name).join('、')}`)
-    } catch (e) {
-      const message = scrub(`获取登录代理失败：${e instanceof Error ? e.message : String(e)}`, secrets)
-      for (const s of batch) this.fail(jobId, s, 'auth_failed', message)
-      return
+    // 转换站：每批运行前现拉 ws_ 代理做登录代理池，拉不到时不退回默认出口，整批失败。
+    // Session Studio：不支持代理池，用站点自己的出口。
+    let proxyPool: string[] = []
+    if (this.importSettings.get().authProvider === 'session') {
+      this.log(jobId, '登录通道：Session Studio（不使用登录代理池，用站点出口）')
+    } else {
+      try {
+        const proxies = await this.sub2api.listProxiesWithAuth(LOGIN_PROXY_PREFIX)
+        if (proxies.length === 0) throw new Error(`sub2api 中没有启用的 ${LOGIN_PROXY_PREFIX} 代理`)
+        proxyPool = proxies.map((p) => p.url)
+        this.log(jobId, `登录代理池：${proxies.map((p) => p.name).join('、')}`)
+      } catch (e) {
+        const message = scrub(`获取登录代理失败：${e instanceof Error ? e.message : String(e)}`, secrets)
+        for (const s of batch) this.fail(jobId, s, 'auth_failed', message)
+        return
+      }
     }
 
     this.log(jobId, `开始授权一批 ${batch.length} 个账号`)

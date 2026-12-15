@@ -56,6 +56,7 @@ describe('loadConfig', () => {
     expect(c.sub2apiUrl).toBe('http://x')
     expect(c.sub2apiAdminKey).toBe('k')
     expect(c.authSiteUrl).toBe('https://convert.yaoheqi.xyz/')
+    expect(c.sessionSiteUrl).toBe('https://session.ameng2027.xyz/')
     expect(c.host).toBe('127.0.0.1')
     expect(c.batchSize).toBe(10)
     expect(c.headless).toBe(true)

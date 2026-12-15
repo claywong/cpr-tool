@@ -12,7 +12,7 @@ import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
  */
 const baseConfig = (url: string): AppConfig => ({
   sub2apiUrl: url, sub2apiAdminKey: 'KEY', toolSecret: Buffer.alloc(32, 5), toolToken: null,
-  host: '127.0.0.1', port: 0, authSiteUrl: 'unused', batchSize: 10, batchTimeoutMs: 5000,
+  host: '127.0.0.1', port: 0, authSiteUrl: 'unused', sessionSiteUrl: 'unused', batchSize: 10, batchTimeoutMs: 5000,
   headless: true, dbPath: ':memory:', publicDir: '/nonexistent',
 })
 

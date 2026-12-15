@@ -216,6 +216,25 @@ describe('JobRunner', () => {
     })
   })
 
+  describe('登录通道', () => {
+    it('Session Studio：不拉 ws_ 代理，传给授权站的代理池为空，日志写明通道', async () => {
+      const logs: string[] = []
+      runner.on('event', (e: JobEvent) => e.type === 'log' && logs.push(e.message))
+      fake.proxies.length = 0 // 没有任何代理时，转换站通道会整批失败；Session Studio 不受影响
+      await settings.save({ authProvider: 'session' })
+      add('alice@example.com')
+      await run()
+      expect(authCalls).toEqual([{ emails: ['alice@example.com'], proxyPool: [] }])
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported' })
+      expect(logs.join('\n')).toContain('Session Studio')
+    })
+
+    it('默认通道是转换站；authProvider 取值不合法时拒绝保存', async () => {
+      expect(settings.get().authProvider).toBe('convert')
+      await expect(settings.save({ authProvider: 'other' })).rejects.toThrow('authProvider')
+    })
+  })
+
   describe('账号倍率与上游模型', () => {
     const modelsOf = (email: string) => fake.accounts.filter((a) => a.name === email).map((a) => a.credentials.model_mapping)
 

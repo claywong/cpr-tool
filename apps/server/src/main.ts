@@ -1,4 +1,5 @@
 import { PlaywrightAuthSiteClient } from './clients/auth-site-client'
+import { SessionStudioClient } from './clients/session-studio-client'
 import { buildApp } from './app'
 import { ConfigError, loadConfigFromDotenv } from './config'
 
@@ -19,7 +20,10 @@ async function main(): Promise<void> {
   }
   const { app, guard } = await buildApp({
     config,
-    authSite: new PlaywrightAuthSiteClient(config.authSiteUrl, config.headless),
+    authSite: {
+      convert: new PlaywrightAuthSiteClient(config.authSiteUrl, config.headless),
+      session: new SessionStudioClient(config.sessionSiteUrl, config.headless),
+    },
   })
   // 优雅退出：关闭数据库使 WAL 检查点落盘，避免丢失最近写入。
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {

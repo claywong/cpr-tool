@@ -25,7 +25,7 @@ describe('守护', () => {
     fake = await startFakeSub2api('KEY')
     const config: AppConfig = {
       sub2apiUrl: fake.url, sub2apiAdminKey: 'KEY', toolSecret: Buffer.alloc(32, 5), toolToken: null, host: '127.0.0.1', port: 0,
-      authSiteUrl: 'unused', batchSize: 10, batchTimeoutMs: 5000, headless: true, dbPath: ':memory:', publicDir: '/nonexistent',
+      authSiteUrl: 'unused', sessionSiteUrl: 'unused', batchSize: 10, batchTimeoutMs: 5000, headless: true, dbPath: ':memory:', publicDir: '/nonexistent',
     }
     built = await buildApp({
       config,

@@ -2,6 +2,7 @@ import fastifyStatic from '@fastify/static'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
+import { AuthSiteRouter, type AuthSites } from './clients/auth-router'
 import type { AuthSiteClient } from './clients/auth-site-client'
 import { Sub2apiClient } from './clients/sub2api-client'
 import type { AppConfig } from './config'
@@ -26,7 +27,8 @@ export interface BuiltApp {
 
 export interface BuildOptions {
   config: AppConfig
-  authSite: AuthSiteClient
+  /** 单个客户端，或按「登录通道」设置切换的一组客户端 */
+  authSite: AuthSiteClient | AuthSites
   sub2api?: Sub2apiClient
   /** 测试注入时钟 */
   now?: () => Date
@@ -59,7 +61,7 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
   const runner = new JobRunner(
     repo,
     client,
-    authSite,
+    'authorizeBatch' in authSite ? authSite : new AuthSiteRouter(authSite, () => importSettings.get().authProvider),
     { batchSize: config.batchSize, batchTimeoutMs: config.batchTimeoutMs },
     importSettings,
   )

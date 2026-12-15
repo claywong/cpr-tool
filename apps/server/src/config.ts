@@ -15,6 +15,8 @@ export interface AppConfig {
   port: number
   /** 转换站（协议登录）地址 */
   authSiteUrl: string
+  /** Session Studio（失效重登）地址 */
+  sessionSiteUrl: string
   batchSize: number
   batchTimeoutMs: number
   headless: boolean
@@ -52,6 +54,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     host: env.TOOL_HOST?.trim() || '127.0.0.1',
     port: Number(env.TOOL_PORT ?? 3210),
     authSiteUrl: env.AUTH_SITE_URL?.trim() || 'https://convert.yaoheqi.xyz/',
+    sessionSiteUrl: env.SESSION_SITE_URL?.trim() || 'https://session.ameng2027.xyz/',
     batchSize: Number(env.BATCH_SIZE ?? 10),
     batchTimeoutMs: Number(env.BATCH_TIMEOUT_MS ?? 20 * 60 * 1000),
     headless: (env.HEADLESS ?? 'true') !== 'false',

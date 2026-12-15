@@ -1,5 +1,6 @@
 import type { ImportExtras, Sub2apiClient } from '../clients/sub2api-client'
 import type { Repository } from '../db/repository'
+import { AUTH_PROVIDERS, type AuthProvider } from '../clients/auth-router'
 
 /**
  * 导入配置：决定导入 sub2api 时使用的分组、并发、优先级和账号代理。
@@ -18,6 +19,8 @@ export interface ImportSettings {
   priority: number | null
   /** 账号计费倍率（>=0）；null 沿用转换站的值 */
   rateMultiplier: number | null
+  /** 登录通道：convert 转换站（支持代理池）；session Session Studio（不支持代理池） */
+  authProvider: AuthProvider
   proxyMode: ProxyMode
   proxyIds: string[]
   /** 导入时丢弃 free 空间的账号；全部是 free 时本地状态记为 free_only */
@@ -31,6 +34,7 @@ export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
   concurrencyLimit: null,
   priority: null,
   rateMultiplier: 0.2,
+  authProvider: 'convert',
   proxyMode: 'none',
   proxyIds: [],
   cleanupFree: false,
@@ -61,6 +65,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
   if (typeof merged.cleanupFree !== 'boolean') throw new SettingsError('cleanupFree 必须是布尔值')
   if (!isPosIntOrNull(merged.concurrencyLimit)) throw new SettingsError('concurrencyLimit 必须是正整数或 null（沿用转换站的值）')
   if (!isPosIntOrNull(merged.priority)) throw new SettingsError('priority 必须是正整数或 null（沿用转换站的值）')
+  if (!AUTH_PROVIDERS.includes(merged.authProvider as AuthProvider)) throw new SettingsError('authProvider 取值不合法')
   const rate = merged.rateMultiplier
   if (rate !== null && !(typeof rate === 'number' && Number.isFinite(rate) && rate >= 0 && rate <= 1000)) {
     throw new SettingsError('rateMultiplier 必须是 0–1000 的数字或 null（沿用转换站的值）')
@@ -74,6 +79,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
     concurrencyLimit: merged.concurrencyLimit as number | null,
     priority: merged.priority as number | null,
     rateMultiplier: rate as number | null,
+    authProvider: merged.authProvider as AuthProvider,
     proxyMode: merged.proxyMode as ProxyMode,
     proxyIds: [...new Set(merged.proxyIds)],
     cleanupFree: merged.cleanupFree,
