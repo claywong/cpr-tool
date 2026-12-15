@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { FieldCrypto } from './crypto'
 import type { ParsedAccount } from '../lib/parse-accounts'
+import { EMPTY_PLAN_META, type PlanMeta, type PlanType } from '../lib/plan-meta'
 
 /**
  * SQLite 存储：账号与运行任务。机密字段经 FieldCrypto 加密。
@@ -33,6 +34,12 @@ export interface AccountView {
   hasRt: boolean
   /** sub2api 中该邮箱的账号 ID（每个工作空间一条），逗号分隔 */
   sub2apiAccountIds: string | null
+  /** 套餐类型 */
+  planType: PlanType | null
+  /** 购买价格，单位为分 */
+  priceCents: number | null
+  /** 理论过期时间，ISO 8601（UTC） */
+  expiresAt: string | null
   createdAt: string
   updatedAt: string
 }
@@ -92,6 +99,9 @@ interface AccountRow {
   error: string | null
   attempts: number
   sub2api_account_ids: string | null
+  plan_type: PlanType | null
+  price_cents: number | null
+  expires_at: string | null
   created_at: string
   updated_at: string
 }
@@ -106,6 +116,9 @@ const toView = (r: AccountRow): AccountView => ({
   attempts: r.attempts,
   hasRt: r.rt_enc !== null,
   sub2apiAccountIds: r.sub2api_account_ids,
+  planType: r.plan_type,
+  priceCents: r.price_cents,
+  expiresAt: r.expires_at,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 })
@@ -171,6 +184,9 @@ export class Repository {
         PRIMARY KEY (job_id, account_id)
       );
     `)
+    this.addColumnIfMissing('accounts', 'plan_type', 'TEXT')
+    this.addColumnIfMissing('accounts', 'price_cents', 'INTEGER')
+    this.addColumnIfMissing('accounts', 'expires_at', 'TEXT')
   }
 
   /** 旧库升级：缺列时补列（SQLite 不支持 ADD COLUMN IF NOT EXISTS）。 */
@@ -194,11 +210,12 @@ export class Repository {
 
   // ---------- accounts ----------
 
-  /** 批量新增；已存在的邮箱计入 duplicates。 */
-  addMany(items: ParsedAccount[]): { added: number; addedIds: number[]; duplicates: string[] } {
+  /** 批量新增；已存在的邮箱计入 duplicates。meta 写入本批每个新增账号。 */
+  addMany(items: ParsedAccount[], meta: PlanMeta = EMPTY_PLAN_META): { added: number; addedIds: number[]; duplicates: string[] } {
     const insert = this.db.prepare(
-      `INSERT OR IGNORE INTO accounts (email, password_enc, mfa_secret_enc, status, created_at, updated_at)
-       VALUES (?, ?, ?, 'pending', ?, ?)`,
+      `INSERT OR IGNORE INTO accounts
+         (email, password_enc, mfa_secret_enc, status, plan_type, price_cents, expires_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
     )
     const duplicates: string[] = []
     const addedIds: number[] = []
@@ -206,7 +223,7 @@ export class Repository {
     this.db.transaction(() => {
       for (const a of items) {
         const ts = now()
-        const res = insert.run(a.email, this.crypto.encrypt(a.password), this.crypto.encrypt(a.mfaSecret), ts, ts)
+        const res = insert.run(a.email, this.crypto.encrypt(a.password), this.crypto.encrypt(a.mfaSecret), meta.planType, meta.priceCents, meta.expiresAt, ts, ts)
         if (res.changes === 1) {
           added += 1
           addedIds.push(Number(res.lastInsertRowid))

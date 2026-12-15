@@ -202,6 +202,34 @@ describe('API：sub2api 账号与本地账号对照、重新导入', () => {
     expect(again.data.skipped).toHaveLength(1)
   })
 
+  it('import-text 带购买信息：本批账号保存套餐、价格（分）与精确到秒的过期时间', async () => {
+    const plan = { planType: 'pro100', price: 19.9, expiresAt: '2027-01-15T10:30:45.678Z' }
+    await json('POST', '/api/accounts/import-text', { text: 'a@example.com----p----M\nb@example.com----p----M', plan })
+    await json('POST', '/api/accounts/import-text', { text: 'c@example.com----p----M' })
+    const items = (await json('GET', '/api/accounts')).data.items as { email: string }[]
+    const byEmail = Object.fromEntries(items.map((i) => [i.email, i]))
+    const expected = { planType: 'pro100', priceCents: 1990, expiresAt: '2027-01-15T10:30:45.000Z' }
+    expect(byEmail['a@example.com']).toMatchObject(expected)
+    expect(byEmail['b@example.com']).toMatchObject(expected)
+    expect(byEmail['c@example.com']).toMatchObject({ planType: null, priceCents: null, expiresAt: null })
+  })
+
+  it.each([
+    [{ planType: 'gold' }, '套餐类型'],
+    [{ price: -1 }, '购买价格'],
+    [{ price: 1.234 }, '最多两位小数'],
+    [{ price: '9' }, '购买价格'],
+    [{ expiresAt: 'not-a-date' }, '过期时间'],
+  ])('import-text 购买信息不合法 %j：返回 400 且不新增账号', async (plan, hint) => {
+    const res = await built.app.inject({
+      method: 'POST', url: '/api/accounts/import-text',
+      payload: { text: 'a@example.com----p----M', plan },
+    })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().message).toContain(hint)
+    expect((await json('GET', '/api/accounts')).data.total).toBe(0)
+  })
+
   it('启动任务：不带参数运行待处理账号；对已导入账号再次运行只更新凭据，不新建账号', async () => {
     await json('POST', '/api/accounts/import-text', { text: 'alice@example.com----pw----MFA' })
     const first = await json('POST', '/api/jobs', {})

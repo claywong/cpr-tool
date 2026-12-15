@@ -3,6 +3,7 @@ import type { Sub2apiClient } from '../clients/sub2api-client'
 import { ACCOUNT_STATUSES, type AccountStatus, type Repository } from '../db/repository'
 import { removeAccounts } from '../services/account-removal'
 import { parseAccountLines } from '../lib/parse-accounts'
+import { parsePlanMeta } from '../lib/plan-meta'
 import { SettingsError, type ImportSettingsService } from '../services/import-settings'
 import { JobAlreadyRunningError, NothingToRunError, type JobEvent, type JobRunner } from '../services/job-runner'
 
@@ -106,10 +107,12 @@ export function registerApi(app: FastifyInstance, { repo, sub2api, runner, impor
   })
 
   app.post('/api/accounts/import-text', async (req, reply) => {
-    const body = req.body as { text?: unknown } | null
+    const body = req.body as { text?: unknown; plan?: unknown } | null
     if (!body || typeof body.text !== 'string' || !body.text.trim()) return fail(reply, 400, 'text 不能为空')
+    const meta = parsePlanMeta(body.plan)
+    if (!meta.ok) return fail(reply, 400, meta.error)
     const parsed = parseAccountLines(body.text)
-    const { added, addedIds, duplicates } = repo.addMany(parsed.accounts)
+    const { added, addedIds, duplicates } = repo.addMany(parsed.accounts, meta.value)
     const skipped = [
       ...parsed.skipped,
       ...duplicates.map((email) => ({ line: 0, reason: `账号已存在：${email}` })),
