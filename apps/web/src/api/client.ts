@@ -159,6 +159,9 @@ export const api = {
     request<{ added: number; addedIds: number[]; skipped: { line: number; reason: string }[] }>('/api/accounts/import-text', {
       method: 'POST', body: JSON.stringify({ text, plan }),
     }),
+  /** 批量修改购买信息：plan 里存在的键才修改，值为 null 表示清空。 */
+  updatePlan: (ids: number[], plan: { planType?: string | null; price?: number | null; expiresAt?: string | null }) =>
+    request<{ updated: number }>('/api/accounts/plan', { method: 'PATCH', body: JSON.stringify({ ids, plan }) }),
   removeMany: (ids: number[], deleteRemote: boolean) =>
     request<{ removed: number; sub2apiRemoved: number }>('/api/accounts/delete', {
       method: 'POST', body: JSON.stringify({ ids, deleteRemote }),

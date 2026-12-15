@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { NButton, NCard, NDataTable, NInput, NSelect, NSpace, NTag, type DataTableColumns } from 'naive-ui'
 import { api, type Account } from '../api/client'
 import DeleteAccountsModal from '../components/DeleteAccountsModal.vue'
+import EditPlanModal from '../components/EditPlanModal.vue'
 import ImportDrawer from '../components/ImportDrawer.vue'
 import { confirmDialog, notify } from '../lib/feedback'
 import { formatDateTime, formatPrice, remainingText } from '../lib/plans'
@@ -22,6 +23,7 @@ const loading = ref(false)
 const checked = ref<number[]>([])
 const showImport = ref(false)
 const pendingDelete = ref<Account[] | null>(null)
+const pendingPlan = ref<Account[] | null>(null)
 
 // 筛选条件放在 URL 查询串里：刷新、前进后退都保持
 const query = computed(() => ({
@@ -85,6 +87,11 @@ const runOne = (a: Account) =>
   run([a.id], a.status === 'imported' ? `${a.email} 已导入过，将重新授权并更新 sub2api。继续？` : undefined)
 const runLabel = (a: Account) => (a.status === 'pending' ? '运行' : a.status === 'imported' ? '重新导入' : '重试')
 
+function onPlanSaved() {
+  pendingPlan.value = null
+  bump()
+}
+
 function onDeleted() {
   pendingDelete.value = null
   checked.value = []
@@ -93,17 +100,23 @@ function onDeleted() {
 
 const columns = computed<DataTableColumns<Account>>(() => [
   { type: 'selection' },
-  { title: '邮箱', key: 'email', minWidth: 220 },
+  { title: '邮箱', key: 'email', minWidth: 200 },
   {
-    title: '状态', key: 'status', width: 140,
+    title: '状态', key: 'status', width: 120,
     render: (a) => h(NTag, { type: ACCOUNT_STATUS_TAG[a.status], size: 'small', round: true }, { default: () => ACCOUNT_STATUS_LABEL[a.status] }),
   },
   {
-    title: '套餐', key: 'planType', width: 100,
-    render: (a) => (a.planType ? h(NTag, { size: 'small', round: true }, { default: () => a.planType }) : '—'),
+    title: '套餐 / 价格', key: 'planType', width: 110,
+    render: (a) => {
+      if (!a.planType && a.priceCents === null) return '—'
+      return h('div', null, [
+        a.planType ? h(NTag, { size: 'small', round: true }, { default: () => a.planType }) : null,
+        a.priceCents === null ? null : h('div', { class: 'muted' }, formatPrice(a.priceCents)),
+      ])
+    },
   },
   {
-    title: '理论过期时间', key: 'expiresAt', width: 190,
+    title: '理论过期', key: 'expiresAt', width: 150,
     render: (a) => {
       if (!a.expiresAt) return '—'
       const r = remainingText(a.expiresAt)
@@ -113,19 +126,19 @@ const columns = computed<DataTableColumns<Account>>(() => [
       ])
     },
   },
-  { title: '价格', key: 'priceCents', width: 90, render: (a) => (a.priceCents === null ? '—' : formatPrice(a.priceCents)) },
-  { title: '次数', key: 'attempts', width: 70 },
+  { title: '次数', key: 'attempts', width: 60 },
   {
-    title: '最近错误', key: 'error', minWidth: 240,
+    title: '最近错误', key: 'error', minWidth: 140,
     render: (a) => h('div', null, [
       a.error ? h('div', { class: 'err-text' }, a.error) : null,
     ]),
   },
   {
-    title: '操作', key: 'actions', width: 170, fixed: 'right',
+    title: '操作', key: 'actions', width: 200, fixed: 'right',
     render: (a) => h(NSpace, { size: 6, wrap: false }, {
       default: () => [
         h(NButton, { size: 'small', disabled: locked.value, onClick: () => runOne(a) }, { default: () => runLabel(a) }),
+        h(NButton, { size: 'small', onClick: () => { pendingPlan.value = [a] } }, { default: () => '套餐' }),
         h(NButton, { size: 'small', type: 'error', secondary: true, onClick: () => { pendingDelete.value = [a] } }, { default: () => '删除' }),
       ],
     }),
@@ -149,13 +162,16 @@ onBeforeUnmount(() => { window.clearInterval(poll); window.clearTimeout(searchTi
       <n-select :value="query.status" :options="statusOptions" style="width: 200px" @update:value="setQuery({ status: $event, page: undefined })" />
       <n-input v-model:value="searchInput" placeholder="搜索邮箱" clearable style="width: 240px" />
       <n-button type="primary" secondary :disabled="locked || !checked.length" @click="runChecked">运行选中（{{ checked.length }}）</n-button>
+      <n-button secondary :disabled="!checked.length" @click="pendingPlan = items.filter((a) => checked.includes(a.id))">
+        设置套餐信息（{{ checked.length }}）
+      </n-button>
       <n-button type="error" secondary :disabled="!checked.length" @click="pendingDelete = items.filter((a) => checked.includes(a.id))">
         删除选中（{{ checked.length }}）
       </n-button>
     </n-space>
 
     <n-data-table
-      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Account) => a.id" :scroll-x="1250"
+      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Account) => a.id" :scroll-x="1030"
       v-model:checked-row-keys="checked as never" :bordered="false"
       :pagination="{ page: query.page, pageSize: PAGE_SIZE, itemCount: total, showQuickJumper: true, prefix: ({ itemCount }) => `共 ${itemCount} 条` }"
       @update:page="setQuery({ page: $event })"
@@ -163,5 +179,6 @@ onBeforeUnmount(() => { window.clearInterval(poll); window.clearTimeout(searchTi
   </n-card>
 
   <import-drawer v-model:show="showImport" />
+  <edit-plan-modal :accounts="pendingPlan" @close="pendingPlan = null" @done="onPlanSaved" />
   <delete-accounts-modal :accounts="pendingDelete" @close="pendingDelete = null" @done="onDeleted" />
 </template>
