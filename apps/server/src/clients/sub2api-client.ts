@@ -99,6 +99,7 @@ export interface DataAccount {
   extra?: Record<string, unknown>
   concurrency?: number
   priority?: number
+  rate_multiplier?: number
   [key: string]: unknown
 }
 
@@ -106,6 +107,8 @@ export interface ImportExtras {
   groupIds?: string[]
   concurrency?: number | null
   priority?: number | null
+  /** 账号计费倍率；null 或缺省表示沿用转换站的值 */
+  rateMultiplier?: number | null
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
@@ -372,6 +375,29 @@ export class Sub2apiClient {
     await this.mustCall('/accounts/bulk-update', '设置账号代理', {
       method: 'POST',
       body: JSON.stringify({ account_ids: accountIds.map(Number), proxy_id: Number(proxyId) }),
+    })
+  }
+
+  /**
+   * 向上游查询账号支持的全部模型（等同管理后台的「同步上游支持的模型」）。
+   * 上游没有返回模型列表，或返回的是配置兜底值时抛出异常。
+   */
+  async syncUpstreamModels(accountId: string): Promise<string[]> {
+    const body = await this.mustCall(`/accounts/${accountId}/models/sync-upstream`, '同步上游模型', { method: 'POST' })
+    const data = (body.data ?? {}) as { models?: unknown; discovery_source?: string }
+    if (data.discovery_source === 'configured_fallback') throw new Error('同步上游模型失败：上游模型列表不可用')
+    const models = Array.isArray(data.models) ? data.models.map((m) => String(m).trim()).filter(Boolean) : []
+    if (models.length === 0) throw new Error('同步上游模型失败：上游没有返回模型')
+    return [...new Set(models)]
+  }
+
+  /** 把一批账号的模型白名单整体设为 models（每个模型映射到自身）。其他凭据字段不变。 */
+  async setModelMapping(accountIds: string[], models: string[]): Promise<void> {
+    if (accountIds.length === 0) return
+    const model_mapping = Object.fromEntries(models.map((m) => [m, m]))
+    await this.mustCall('/accounts/bulk-update', '设置账号模型', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids: accountIds.map(Number), credentials: { model_mapping } }),
     })
   }
 

@@ -221,6 +221,7 @@ export class JobRunner extends EventEmitter {
       const after = await this.sub2api.findAccountsByEmail(s.email)
       const wanted = new Set(incoming.map(wsOf))
       const ids = after.filter((a) => a.upstreamAccountId && wanted.has(a.upstreamAccountId)).map((a) => a.id)
+      await this.syncModels(jobId, s, ids)
       this.repo.markImported(s.id, ids)
       this.repo.setJobItem(jobId, s.id, 'imported', null)
       this.emit('event', {
@@ -250,6 +251,7 @@ export class JobRunner extends EventEmitter {
       ...a,
       ...(target.extras.concurrency ? { concurrency: target.extras.concurrency } : {}),
       ...(target.extras.priority ? { priority: target.extras.priority } : {}),
+      ...(target.extras.rateMultiplier != null ? { rate_multiplier: target.extras.rateMultiplier } : {}),
     }))
     const outcome = await this.sub2api.importAccounts(accounts, target.extras)
     const beforeIds = new Set(before.map((a) => a.id))
@@ -266,6 +268,23 @@ export class JobRunner extends EventEmitter {
       await this.sub2api.setProxy(added.map((a) => a.id), target.proxyId)
     }
     return null
+  }
+
+  /**
+   * 向上游同步每个账号支持的全部模型，并写成模型白名单。
+   * 转换站导出的白名单可能不全；更新凭据时也会把它覆盖回去，所以新建和更新的账号都要同步。
+   * 失败只记日志，不影响导入结果。
+   */
+  private async syncModels(jobId: number, s: AccountSecrets, accountIds: string[]): Promise<void> {
+    for (const id of accountIds) {
+      try {
+        const models = await this.sub2api.syncUpstreamModels(id)
+        await this.sub2api.setModelMapping([id], models)
+        this.log(jobId, `${s.email}：账号 ${id} 已同步 ${models.length} 个上游模型`)
+      } catch (e) {
+        this.log(jobId, `${s.email}：账号 ${id} 同步上游模型失败，沿用现有模型：${scrub(e instanceof Error ? e.message : String(e))}`)
+      }
+    }
   }
 
   private async lookup(email: string): Promise<Sub2apiAccount[]> {

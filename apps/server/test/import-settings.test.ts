@@ -58,11 +58,11 @@ describe('ImportSettingsService', () => {
     expect(svc.get().groupIds).toEqual(['2'])
   })
 
-  it('resolve：默认配置不指定分组和代理；分组、并发、优先级进入 extras', async () => {
+  it('resolve：默认配置不指定分组和代理；分组、并发、优先级、倍率进入 extras', async () => {
     expect(await svc.resolve()).toMatchObject({ extras: { groupIds: [], concurrency: null, priority: null }, proxyId: undefined })
     await svc.save({ groupIds: ['2', '7'], concurrencyLimit: 9, priority: 4 })
     const t = await svc.resolve()
-    expect(t.extras).toEqual({ groupIds: ['2', '7'], concurrency: 9, priority: 4 })
+    expect(t.extras).toEqual({ groupIds: ['2', '7'], concurrency: 9, priority: 4, rateMultiplier: 0.2 })
     expect(t.description).toContain('分组 2 个')
   })
 

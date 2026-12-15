@@ -4,7 +4,7 @@ import type { Repository } from '../db/repository'
 /**
  * 导入配置：决定导入 sub2api 时使用的分组、并发、优先级和账号代理。
  * - groupIds 为空：账号不加入任何分组。
- * - concurrencyLimit / priority 为 null：沿用转换站导出的值。
+ * - concurrencyLimit / priority / rateMultiplier 为 null：沿用转换站导出的值。
  * - proxyMode：none 不指定；fixed 固定一个；rotate 在所选代理间按顺序轮换（未选则用全部启用代理）；
  *   least_used 每次选「启用且绑定账号数最少」的代理。
  * - reuseProxy：同邮箱在 sub2api 里已有账号并绑定了启用的代理时，新账号沿用该代理，不再按策略选。
@@ -16,6 +16,8 @@ export interface ImportSettings {
   groupIds: string[]
   concurrencyLimit: number | null
   priority: number | null
+  /** 账号计费倍率（>=0）；null 沿用转换站的值 */
+  rateMultiplier: number | null
   proxyMode: ProxyMode
   proxyIds: string[]
   /** 导入时丢弃 free 空间的账号；全部是 free 时本地状态记为 free_only */
@@ -28,6 +30,7 @@ export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
   groupIds: [],
   concurrencyLimit: null,
   priority: null,
+  rateMultiplier: 0.2,
   proxyMode: 'none',
   proxyIds: [],
   cleanupFree: false,
@@ -58,6 +61,10 @@ export function normalizeSettings(input: unknown): ImportSettings {
   if (typeof merged.cleanupFree !== 'boolean') throw new SettingsError('cleanupFree 必须是布尔值')
   if (!isPosIntOrNull(merged.concurrencyLimit)) throw new SettingsError('concurrencyLimit 必须是正整数或 null（沿用转换站的值）')
   if (!isPosIntOrNull(merged.priority)) throw new SettingsError('priority 必须是正整数或 null（沿用转换站的值）')
+  const rate = merged.rateMultiplier
+  if (rate !== null && !(typeof rate === 'number' && Number.isFinite(rate) && rate >= 0 && rate <= 1000)) {
+    throw new SettingsError('rateMultiplier 必须是 0–1000 的数字或 null（沿用转换站的值）')
+  }
   if (!MODES.includes(merged.proxyMode as ProxyMode)) throw new SettingsError('proxyMode 取值不合法')
   if (merged.proxyMode === 'fixed' && merged.proxyIds.length !== 1) {
     throw new SettingsError('固定代理模式必须恰好选择 1 个代理')
@@ -66,6 +73,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
     groupIds: [...new Set(merged.groupIds)],
     concurrencyLimit: merged.concurrencyLimit as number | null,
     priority: merged.priority as number | null,
+    rateMultiplier: rate as number | null,
     proxyMode: merged.proxyMode as ProxyMode,
     proxyIds: [...new Set(merged.proxyIds)],
     cleanupFree: merged.cleanupFree,
@@ -119,6 +127,7 @@ export class ImportSettingsService {
       groupIds: s.groupIds,
       concurrency: s.concurrencyLimit,
       priority: s.priority,
+      rateMultiplier: s.rateMultiplier,
     }
     const notes: string[] = []
     if (s.groupIds.length > 0) notes.push(`分组 ${s.groupIds.length} 个`)

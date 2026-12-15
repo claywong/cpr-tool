@@ -15,6 +15,7 @@ export interface FakeAccount {
   schedulable: boolean
   priority: number
   concurrency: number
+  rate_multiplier: number
   current_concurrency: number
   credentials: Record<string, unknown>
   extra: Record<string, unknown>
@@ -44,7 +45,9 @@ export interface FakeSub2api {
   /** 每次 PUT /accounts/:id 的 id 与请求体 */
   updates: { id: number; body: Record<string, unknown> }[]
   /** 每次 bulk-update 的请求体 */
-  bulkUpdates: { account_ids: number[]; proxy_id: number }[]
+  bulkUpdates: { account_ids: number[]; proxy_id?: number; credentials?: Record<string, unknown> }[]
+  /** 上游模型同步返回的模型；设为 null 时同步返回 502 */
+  upstreamModels: string[] | null
   /** 被批量删除的账号 ID */
   deleted: number[]
   /** 设为 true 时 batch-delete 返回 500 */
@@ -97,6 +100,7 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
       schedulable: true,
       priority: opts.priority ?? 1,
       concurrency: opts.concurrency ?? 10,
+      rate_multiplier: 1,
       current_concurrency: opts.currentConcurrency ?? 0,
       credentials: {
         email,
@@ -117,6 +121,7 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
     importBodies: [],
     updates: [],
     bulkUpdates: [],
+    upstreamModels: ['m-a', 'm-b', 'm-c'],
     deleted: [],
     failDelete: false,
     deleteErrorIds: [],
@@ -230,6 +235,7 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
             const cred = a.credentials as Record<string, unknown>
             const acc = mkAccount(String(cred.email), { workspace: String(cred.chatgpt_account_id), plan: String(cred.plan_type), groupIds })
             acc.credentials = { ...cred }
+            acc.rate_multiplier = typeof a.rate_multiplier === 'number' ? a.rate_multiplier : 1
             acc.extra = { ...((a.extra as Record<string, unknown>) ?? {}), email: cred.email, workspace_id: cred.chatgpt_account_id }
           }
         }
@@ -264,12 +270,22 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
     }
     if (req.method === 'POST' && path === '/accounts/bulk-update') {
       void readBody(req).then((body) => {
-        const b = body as { account_ids: number[]; proxy_id: number }
+        const b = body as { account_ids: number[]; proxy_id?: number; credentials?: Record<string, unknown> }
         state.bulkUpdates.push(b)
-        for (const a of accounts) if (b.account_ids.includes(a.id)) a.proxy_id = b.proxy_id
+        for (const a of accounts) {
+          if (!b.account_ids.includes(a.id)) continue
+          if (b.proxy_id !== undefined) a.proxy_id = b.proxy_id
+          if (b.credentials) a.credentials = { ...a.credentials, ...b.credentials }
+        }
         ok({ success: b.account_ids.length, failed: 0 })
       })
       return
+    }
+    const sync = path.match(/^\/accounts\/(\d+)\/models\/sync-upstream$/)
+    if (sync && req.method === 'POST') {
+      if (!accounts.some((a) => a.id === Number(sync[1]))) return send(404, { code: 404, message: '账号不存在' })
+      if (state.upstreamModels === null) return send(502, { code: 502, message: 'Failed to sync upstream models from upstream' })
+      return ok({ models: state.upstreamModels, metadata: {}, discovery_source: 'upstream' })
     }
     const m = path.match(/^\/accounts\/(\d+)(\/clear-error)?$/)
     if (m && req.method === 'POST' && m[2]) {
@@ -306,6 +322,7 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
       schedulable: a.schedulable,
       priority: a.priority,
       concurrency: a.concurrency,
+      rate_multiplier: a.rate_multiplier,
       current_concurrency: a.current_concurrency,
       credentials: cred,
       credentials_status: { has_refresh_token: Boolean(a.credentials.refresh_token) },

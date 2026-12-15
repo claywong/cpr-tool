@@ -162,12 +162,12 @@ describe('JobRunner', () => {
   })
 
   describe('导入配置', () => {
-    it('默认配置：不加分组、不绑定代理、不调用批量设置代理', async () => {
+    it('默认配置：不加分组、不绑定代理、不调用批量设置代理（同步模型的批量更新除外）', async () => {
       add('alice@example.com')
       await run()
       expect(fake.importBodies[0]).toMatchObject({ group_ids: [] })
       expect(proxyOf('alice@example.com')).toEqual([null])
-      expect(fake.bulkUpdates).toEqual([])
+      expect(fake.bulkUpdates.filter((b) => b.proxy_id !== undefined)).toEqual([])
     })
 
     it('分组、并发、优先级与最少使用代理：请求带上它们，账号绑定绑定数最少的启用代理', async () => {
@@ -213,6 +213,57 @@ describe('JobRunner', () => {
       expect(statusOf('carol@example.com')).toMatchObject({ status: 'import_failed' })
       expect(statusOf('carol@example.com').error).toContain('没有可用的启用代理')
       expect(fake.accounts.filter((a) => a.name === 'carol@example.com')).toHaveLength(0)
+    })
+  })
+
+  describe('账号倍率与上游模型', () => {
+    const modelsOf = (email: string) => fake.accounts.filter((a) => a.name === email).map((a) => a.credentials.model_mapping)
+
+    it('默认倍率 0.2 随导入请求发送，新账号的模型白名单同步为上游全部模型', async () => {
+      add('alice@example.com')
+      await run()
+      const sent = (fake.importBodies[0].data as { accounts: { rate_multiplier: number }[] }).accounts[0]
+      expect(sent.rate_multiplier).toBe(0.2)
+      expect(fake.accounts[0].rate_multiplier).toBe(0.2)
+      expect(modelsOf('alice@example.com')).toEqual([{ 'm-a': 'm-a', 'm-b': 'm-b', 'm-c': 'm-c' }])
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported' })
+    })
+
+    it('倍率为 null 时不发送，沿用转换站的值；自定义倍率照发', async () => {
+      await settings.save({ rateMultiplier: null })
+      add('alice@example.com')
+      await run()
+      expect((fake.importBodies[0].data as { accounts: object[] }).accounts[0]).not.toHaveProperty('rate_multiplier')
+      await settings.save({ rateMultiplier: 0.5 })
+      add('carol@example.com')
+      await run()
+      expect((fake.importBodies[1].data as { accounts: { rate_multiplier: number }[] }).accounts[0].rate_multiplier).toBe(0.5)
+    })
+
+    it('更新已有账号时也同步模型，不被转换站导出的白名单覆盖', async () => {
+      const old = fake.seed('alice@example.com', { workspace: 'ws_p_alice', status: 'error', errorMessage: 'Token revoked' })
+      old.rate_multiplier = 0.3
+      fake.upstreamModels = ['m-x', 'm-y']
+      add('alice@example.com')
+      await run()
+      expect(old.credentials.model_mapping).toEqual({ 'm-x': 'm-x', 'm-y': 'm-y' })
+      expect(old.rate_multiplier).toBe(0.3) // 已有账号的倍率不改
+    })
+
+    it('同步上游模型失败：账号仍导入成功，日志写明原因', async () => {
+      const logs: string[] = []
+      runner.on('event', (e: JobEvent) => e.type === 'log' && logs.push(e.message))
+      fake.upstreamModels = null
+      add('alice@example.com')
+      await run()
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported' })
+      expect(modelsOf('alice@example.com')).toEqual([undefined])
+      expect(logs.join('\n')).toContain('同步上游模型失败')
+    })
+
+    it('倍率不合法时拒绝保存', async () => {
+      await expect(settings.save({ rateMultiplier: -1 })).rejects.toThrow('rateMultiplier')
+      await expect(settings.save({ rateMultiplier: '0.2' })).rejects.toThrow('rateMultiplier')
     })
   })
 
