@@ -44,16 +44,18 @@ describe('scrub', () => {
 })
 
 describe('loadConfig', () => {
-  const base = { cpr_url: 'http://x/', cpr_adminkey: 'k', TOOL_SECRET: Buffer.alloc(32, 1).toString('base64') }
+  const base = { sub2api_url: 'http://x/', sub2api_adminkey: 'k', TOOL_SECRET: Buffer.alloc(32, 1).toString('base64') }
   it('缺少必填项时抛出 ConfigError 并列出名称', () => {
-    expect(() => loadConfig({})).toThrow(/cpr_url.*cpr_adminkey.*TOOL_SECRET/)
+    expect(() => loadConfig({})).toThrow(/sub2api_url.*sub2api_adminkey.*TOOL_SECRET/)
   })
   it('TOOL_SECRET 长度不对时报错', () => {
     expect(() => loadConfig({ ...base, TOOL_SECRET: 'abc' })).toThrow(ConfigError)
   })
   it('默认值', () => {
     const c = loadConfig(base)
-    expect(c.cprUrl).toBe('http://x')
+    expect(c.sub2apiUrl).toBe('http://x')
+    expect(c.sub2apiAdminKey).toBe('k')
+    expect(c.authSiteUrl).toBe('https://convert.yaoheqi.xyz/')
     expect(c.host).toBe('127.0.0.1')
     expect(c.batchSize).toBe(10)
     expect(c.headless).toBe(true)

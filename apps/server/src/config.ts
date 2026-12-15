@@ -7,12 +7,13 @@ import { fileURLToPath } from 'node:url'
  * @author wangzhong
  */
 export interface AppConfig {
-  cprUrl: string
-  cprAdminKey: string
+  sub2apiUrl: string
+  sub2apiAdminKey: string
   toolSecret: Buffer
   toolToken: string | null
   host: string
   port: number
+  /** 转换站（协议登录）地址 */
   authSiteUrl: string
   batchSize: number
   batchTimeoutMs: number
@@ -33,8 +34,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     if (!value) missing.push(name)
     return value ?? ''
   }
-  const cprUrl = need('cpr_url').replace(/\/+$/, '')
-  const cprAdminKey = need('cpr_adminkey')
+  const sub2apiUrl = need('sub2api_url').replace(/\/+$/, '')
+  const sub2apiAdminKey = need('sub2api_adminkey')
   const secretRaw = need('TOOL_SECRET')
   if (missing.length > 0) {
     throw new ConfigError(`缺少必填配置：${missing.join('、')}（请检查 .env）`)
@@ -44,13 +45,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new ConfigError('TOOL_SECRET 必须是 32 字节的 base64 字符串（可用 `openssl rand -base64 32` 生成）')
   }
   return {
-    cprUrl,
-    cprAdminKey,
+    sub2apiUrl,
+    sub2apiAdminKey,
     toolSecret,
     toolToken: env.TOOL_TOKEN?.trim() || null,
     host: env.TOOL_HOST?.trim() || '127.0.0.1',
     port: Number(env.TOOL_PORT ?? 3210),
-    authSiteUrl: env.AUTH_SITE_URL?.trim() || 'https://ooo.20240125.xyz/',
+    authSiteUrl: env.AUTH_SITE_URL?.trim() || 'https://convert.yaoheqi.xyz/',
     batchSize: Number(env.BATCH_SIZE ?? 10),
     batchTimeoutMs: Number(env.BATCH_TIMEOUT_MS ?? 20 * 60 * 1000),
     headless: (env.HEADLESS ?? 'true') !== 'false',

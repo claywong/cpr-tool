@@ -1,17 +1,16 @@
-import type { CprAccount, CprClient } from '../clients/cpr-client'
+import type { Sub2apiAccount, Sub2apiClient } from '../clients/sub2api-client'
 import type { Repository } from '../db/repository'
-import type { ImportSettingsService } from './import-settings'
 import { JobAlreadyRunningError, NothingToRunError, type JobRunner } from './job-runner'
 
 /**
- * 守护：定期检查 cpr 账号，凭据失效且本地有账号时自动重新导入。
+ * 守护：定期检查 sub2api 账号，凭据失效且本地有账号时自动重新导入。
  *
  * 安全设计：
  * - 只对白名单里的凭据类原因动作；被封、未验证只告警。
  * - 同一账号最多自动尝试 3 次，间隔 30 分钟 / 2 小时 / 6 小时；之后放弃，等人处理。
  * - 每轮、每日有上限；连续 3 次任务全部失败时守护自动关闭。
- * - 默认关闭，默认干跑（只记录「将会重新导入」）；自动模式要求已开启「固定工作空间」。
- * - 该账号在 cpr 中出现同邮箱多个账号（warning）时暂停，避免放大重复。
+ * - 默认关闭，默认干跑（只记录「将会重新导入」）。
+ * - 同邮箱在 sub2api 里有多个账号（每个工作空间一条）时，按邮箱合并为一个候选。
  * @author wangzhong
  */
 export type GuardMode = 'dry_run' | 'auto'
@@ -53,14 +52,13 @@ export type Decision =
   | 'alert_only'
   | 'ignored_reason'
   | 'no_local'
-  | 'paused_duplicate'
   | 'gave_up'
   | 'cooldown'
   | 'limit'
 
 export interface Candidate {
   email: string
-  cprAccountId: string
+  sub2apiAccountId: string
   status: string
   reason: string | null
   localAccountId: number | null
@@ -115,9 +113,8 @@ export class GuardService {
 
   constructor(
     private readonly repo: Repository,
-    private readonly cpr: CprClient,
+    private readonly sub2api: Sub2apiClient,
     private readonly runner: JobRunner,
-    private readonly importSettings: ImportSettingsService,
     private readonly now: () => Date = () => new Date(),
   ) {}
 
@@ -127,9 +124,6 @@ export class GuardService {
 
   saveSettings(input: unknown): GuardSettings {
     const settings = normalizeGuardSettings(input)
-    if (settings.enabled && settings.mode === 'auto' && !this.importSettings.get().pinWorkspace) {
-      throw new GuardSettingsError('自动模式要求先在「导入配置」里开启「固定工作空间」，否则重新导入可能在 cpr 产生重复账号')
-    }
     this.repo.setSetting(SETTINGS_KEY, settings)
     return settings
   }
@@ -177,9 +171,9 @@ export class GuardService {
     const settings = this.getSettings()
     const at = this.now()
     this.lastTickAt = at
-    const mode: GuardMode = settings.mode === 'auto' && this.importSettings.get().pinWorkspace ? 'auto' : 'dry_run'
-    const accounts = await this.cpr.listAllAccounts()
-    const errors = accounts.filter((a) => a.status === 'error')
+    const mode: GuardMode = settings.mode
+    const accounts = await this.sub2api.listAllAccounts()
+    const errors = firstPerEmail(accounts.filter((a) => a.status === 'error'))
     this.resetHealthy(accounts)
 
     const local = this.repo.findByEmails(errors.flatMap((a) => (a.email ? [a.email] : [])))
@@ -210,9 +204,6 @@ export class GuardService {
     } else if (todo.length > 0) {
       this.trigger(todo, result, at)
     }
-    if (settings.mode === 'auto' && mode === 'dry_run') {
-      result.skippedReason = '自动模式需要开启「固定工作空间」，本轮按干跑处理'
-    }
     this.lastResult = result
     this.repo.setSetting(LAST_KEY, result)
     return result
@@ -228,13 +219,13 @@ export class GuardService {
     if (this.startupLogged && !changed) return
     this.startupLogged = true
     const trend = prev ? `，上一轮 ${prev.errorCount} 个` : ''
-    this.repo.addGuardEvent('check', null, null, `检查完成：cpr 共 ${result.checked} 个账号，error ${result.errorCount} 个${trend}`)
+    this.repo.addGuardEvent('check', null, null, `检查完成：sub2api 共 ${result.checked} 个账号，error ${result.errorCount} 个${trend}`)
   }
 
-  /** 对单个 cpr 的 error 账号做决定。 */
-  private decide(a: CprAccount, s: GuardSettings, local: Map<string, { id: number; status: string }>, at: Date): Candidate {
+  /** 对单个 sub2api 的 error 账号做决定。 */
+  private decide(a: Sub2apiAccount, s: GuardSettings, local: Map<string, { id: number; status: string }>, at: Date): Candidate {
     const base = {
-      email: a.email ?? '', cprAccountId: a.id, status: a.status, reason: a.errorReason, localAccountId: null as number | null,
+      email: a.email ?? '', sub2apiAccountId: a.id, status: a.status, reason: a.errorReason, localAccountId: null as number | null,
     }
     const mk = (decision: Decision, detail: string, localAccountId: number | null = null): Candidate => ({
       ...base, localAccountId, decision, detail,
@@ -244,8 +235,6 @@ export class GuardService {
     if (!reason || !s.reasons.includes(reason)) return mk('ignored_reason', `原因 ${reason ?? '未知'} 不在自动处理名单`)
     const hit = a.email ? local.get(a.email.toLowerCase()) : undefined
     if (!hit) return mk('no_local', '本地没有该账号的凭据')
-    const view = this.repo.getView(hit.id)
-    if (view?.warning) return mk('paused_duplicate', view.warning, hit.id)
     const st = this.repo.getGuardState(hit.id)
     if (st?.paused || (st && st.attempts >= MAX_ATTEMPTS)) {
       if (st && !st.paused) this.repo.saveGuardState({ ...st, paused: true })
@@ -255,9 +244,10 @@ export class GuardService {
     return mk('would_reimport', '满足条件', hit.id)
   }
 
-  /** cpr 中已恢复正常的账号，清除守护状态，下次出问题重新计数。 */
-  private resetHealthy(accounts: CprAccount[]): void {
-    const healthy = new Set(accounts.filter((a) => a.status !== 'error' && a.email).map((a) => a.email!.toLowerCase()))
+  /** sub2api 中已恢复正常的邮箱（其全部账号都不是 error），清除守护状态，下次出问题重新计数。 */
+  private resetHealthy(accounts: Sub2apiAccount[]): void {
+    const broken = new Set(accounts.filter((a) => a.status === 'error' && a.email).map((a) => a.email!.toLowerCase()))
+    const healthy = new Set(accounts.filter((a) => a.email && !broken.has(a.email.toLowerCase())).map((a) => a.email!.toLowerCase()))
     for (const st of this.repo.listGuardStates()) {
       const view = this.repo.getView(st.accountId)
       if (!view || healthy.has(view.email.toLowerCase())) this.repo.deleteGuardState(st.accountId)
@@ -325,6 +315,17 @@ export class GuardService {
 /** ISO 时间转东八区 `YYYY-MM-DD HH:mm:ss`，用于写进给人看的说明。 */
 export function formatCst(iso: string): string {
   return new Date(new Date(iso).getTime() + 8 * 3_600_000).toISOString().replace('T', ' ').slice(0, 19)
+}
+
+/** 同邮箱多个 error 账号只留第一个，避免同一邮箱重复触发。 */
+function firstPerEmail(list: Sub2apiAccount[]): Sub2apiAccount[] {
+  const seen = new Set<string>()
+  return list.filter((a) => {
+    const key = (a.email ?? a.id).toLowerCase()
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 function errText(e: unknown): string {

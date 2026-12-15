@@ -1,0 +1,417 @@
+import { scrub } from '../lib/mask'
+
+/**
+ * sub2api 管理接口客户端（认证头 x-api-key，响应信封 { code, message, data }，code=0 表示成功）。
+ * - 导入：POST /api/v1/admin/accounts/data（sub2api-data 格式，与转换站导出格式一致）。
+ * - 同邮箱可有多个账号（每个工作空间一条）。
+ * @author wangzhong
+ */
+export type ImportOutcome =
+  | { kind: 'ok'; created: number }
+  | { kind: 'rejected'; message: string }
+  | { kind: 'unknown'; message: string }
+
+export interface Sub2apiClientOptions {
+  timeoutMs?: number
+  retries?: number
+  backoffMs?: number
+  fetchImpl?: typeof fetch
+}
+
+interface Envelope {
+  code?: number
+  message?: string
+  data?: unknown
+}
+
+export interface Sub2apiAccount {
+  id: string
+  /** 来自 credentials.email / extra.email，缺失时回退到账号名 */
+  email: string | null
+  name: string
+  /** sub2api 状态：active / inactive / error */
+  status: string
+  errorMessage: string | null
+  /** 由 error_message 归类得到，见 classifyError */
+  errorReason: string | null
+  /** 上游工作空间 ID（ChatGPT account id） */
+  upstreamAccountId: string | null
+  planType: string
+  /** 账号绑定的代理 ID；未绑定为 null */
+  outboundProxyId: string | null
+  enabled: boolean
+  /** 调度开关；false 即 sub2api 里的「暂停」（与 status 无关） */
+  schedulable: boolean
+  /** 调度优先级，数值越小越优先；接口未返回时为 null */
+  priority: number | null
+  /** 并发上限（总数）；接口未返回时为 null */
+  concurrency: number | null
+  /** 当前正在使用的并发数；接口未返回时为 null */
+  currentConcurrency: number | null
+  hasRefreshToken: boolean
+  addedAt: string
+}
+
+export interface Sub2apiAccountPage {
+  items: Sub2apiAccount[]
+  page: { page: number; pageSize: number; total: number; totalPages: number }
+}
+
+/** 账号的降智检测情况：来自 sub2api 的性能汇总与质量检测计划。 */
+export interface Sub2apiDegradation {
+  /** 窗口内降智百分比（0–100）；没有采样时为 null */
+  percent: number | null
+  /** 窗口内参与统计的探测轮数 */
+  samples: number
+  /** 是否被性能规则暂停 */
+  paused: boolean
+  /** 是否有启用的质量检测计划 */
+  planEnabled: boolean
+}
+
+export interface Sub2apiGroup {
+  id: string
+  name: string
+  enabled: boolean
+  platform: string
+}
+
+export interface Sub2apiProxy {
+  id: string
+  name: string
+  /** 形如 scheme://host:port，不含账号密码 */
+  endpoint: string
+  enabled: boolean
+  accountCount: number
+}
+
+/** 带登录凭据的代理，只在内存中用于拼接转换站的代理池。 */
+export interface Sub2apiProxyWithAuth extends Sub2apiProxy {
+  url: string
+}
+
+/** 转换站导出的 sub2api-data 账号条目（只声明用到的字段）。 */
+export interface DataAccount {
+  name: string
+  platform: string
+  type: string
+  credentials: Record<string, unknown>
+  extra?: Record<string, unknown>
+  concurrency?: number
+  priority?: number
+  [key: string]: unknown
+}
+
+export interface ImportExtras {
+  groupIds?: string[]
+  concurrency?: number | null
+  priority?: number | null
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+const API = '/api/v1/admin'
+
+/** 把 error_message 归类为守护使用的原因。无法归类返回 'other'。 */
+export function classifyError(message: string | null | undefined): string | null {
+  if (!message) return null
+  const m = message.toLowerCase()
+  if (/banned|suspended|deactivated|account_deactivated/.test(m)) return 'account_banned'
+  if (/verif|phone/.test(m)) return 'account_unverified'
+  if (/token.*expired|expired.*token|access_token_expired/.test(m)) return 'access_token_expired'
+  if (/revoked|invalidated|invalid_grant|refresh.*fail|401|unauthorized|credential/.test(m)) return 'credential_invalid'
+  return 'other'
+}
+
+export class Sub2apiClient {
+  private readonly timeoutMs: number
+  private readonly retries: number
+  private readonly backoffMs: number
+  private readonly fetchImpl: typeof fetch
+
+  constructor(
+    private readonly baseUrl: string,
+    private readonly adminKey: string,
+    opts: Sub2apiClientOptions = {},
+  ) {
+    this.timeoutMs = opts.timeoutMs ?? 60_000
+    this.retries = opts.retries ?? 3
+    this.backoffMs = opts.backoffMs ?? 1000
+    this.fetchImpl = opts.fetchImpl ?? fetch
+  }
+
+  private async call(path: string, init: RequestInit = {}): Promise<{ status: number; body: Envelope }> {
+    const res = await this.fetchImpl(`${this.baseUrl}${API}${path}`, {
+      ...init,
+      headers: { 'x-api-key': this.adminKey, 'content-type': 'application/json', ...(init.headers ?? {}) },
+      signal: AbortSignal.timeout(this.timeoutMs),
+    })
+    const body = (await res.json().catch(() => ({}))) as Envelope
+    return { status: res.status, body }
+  }
+
+  /** 成功：HTTP 2xx 且 code 为 0 或缺省。 */
+  private static ok(r: { status: number; body: Envelope }): boolean {
+    return r.status >= 200 && r.status < 300 && (r.body.code === undefined || r.body.code === 0)
+  }
+
+  private async mustCall(path: string, what: string, init: RequestInit = {}): Promise<Envelope> {
+    const r = await this.call(path, init)
+    if (!Sub2apiClient.ok(r)) throw new Error(`${what}失败：HTTP ${r.status} ${scrub(r.body.message ?? '')}`)
+    return r.body
+  }
+
+  /** 检查 sub2api 连通性与管理密钥是否有效。 */
+  async ping(): Promise<{ ok: boolean; message: string }> {
+    try {
+      const r = await this.call('/accounts?page=1&page_size=1&platform=openai')
+      if (Sub2apiClient.ok(r)) return { ok: true, message: 'OK' }
+      return { ok: false, message: `HTTP ${r.status}：${scrub(r.body.message ?? '请求失败')}` }
+    } catch (e) {
+      return { ok: false, message: `无法连接 sub2api：${scrub(errMessage(e))}` }
+    }
+  }
+
+  /**
+   * 导入一批账号（sub2api-data 格式）。
+   * - 成功：ok。
+   * - 429 / 5xx：退避重试，仍失败按 rejected 返回。
+   * - 网络错误、超时：unknown，由调用方先核对账号目录。
+   * - 其他 4xx 或 account_failed > 0：rejected。
+   */
+  async importAccounts(accounts: DataAccount[], extras: ImportExtras = {}): Promise<ImportOutcome> {
+    const payload = JSON.stringify({
+      data: { type: 'sub2api-data', version: 1, exported_at: new Date().toISOString(), proxies: [], accounts },
+      group_ids: (extras.groupIds ?? []).map(Number),
+      skip_default_group_bind: true,
+    })
+    let lastMessage = ''
+    for (let attempt = 0; attempt <= this.retries; attempt += 1) {
+      if (attempt > 0) await sleep(this.backoffMs * 2 ** (attempt - 1))
+      let res: { status: number; body: Envelope }
+      try {
+        res = await this.call('/accounts/data', { method: 'POST', body: payload })
+      } catch (e) {
+        return { kind: 'unknown', message: `请求 sub2api 失败：${scrub(errMessage(e))}` }
+      }
+      const { status, body } = res
+      const message = scrub(body.message ?? `HTTP ${status}`)
+      if (Sub2apiClient.ok(res)) {
+        const data = (body.data ?? {}) as { account_created?: number; account_failed?: number; errors?: { message?: string }[] }
+        if ((data.account_failed ?? 0) > 0) {
+          const why = (data.errors ?? []).map((e) => e.message).filter(Boolean).join('；')
+          return { kind: 'rejected', message: scrub(`sub2api 拒绝了 ${data.account_failed} 个账号：${why || '原因未返回'}`) }
+        }
+        return { kind: 'ok', created: data.account_created ?? 0 }
+      }
+      if (status === 429 || status >= 500) {
+        lastMessage = message
+        continue
+      }
+      return { kind: 'rejected', message }
+    }
+    return { kind: 'rejected', message: lastMessage || 'sub2api 暂不可用' }
+  }
+
+  /** 分页列出 sub2api 中的 openai oauth 账号（只读，不含令牌）。 */
+  async listAccounts(opts: {
+    page?: number
+    pageSize?: number
+    search?: string
+    status?: string
+    /** 排序字段：priority（优先级）或 created_at（添加时间）；缺省按 sub2api 默认（名称） */
+    sortBy?: 'priority' | 'created_at'
+    sortOrder?: 'asc' | 'desc'
+  }): Promise<Sub2apiAccountPage> {
+    const q = new URLSearchParams({
+      platform: 'openai',
+      type: 'oauth',
+      page: String(opts.page ?? 1),
+      page_size: String(opts.pageSize ?? 50),
+    })
+    if (opts.search) q.set('search', opts.search)
+    if (opts.status) q.set('status', opts.status)
+    if (opts.sortBy) {
+      q.set('sort_by', opts.sortBy)
+      q.set('sort_order', opts.sortOrder === 'desc' ? 'desc' : 'asc')
+    }
+    const body = await this.mustCall(`/accounts?${q}`, '查询 sub2api 账号')
+    const data = (body.data ?? {}) as { items?: Record<string, unknown>[]; total?: number; page?: number; page_size?: number; pages?: number }
+    const items = (data.items ?? []).map(toAccount)
+    return {
+      items,
+      page: {
+        page: data.page ?? 1,
+        pageSize: data.page_size ?? items.length,
+        total: data.total ?? items.length,
+        totalPages: data.pages ?? 1,
+      },
+    }
+  }
+
+  /** 读取 sub2api 的全部 openai oauth 账号（自动翻页，只读）。 */
+  async listAllAccounts(): Promise<Sub2apiAccount[]> {
+    const out: Sub2apiAccount[] = []
+    for (let page = 1; page <= 100; page += 1) {
+      const r = await this.listAccounts({ page, pageSize: 100 })
+      out.push(...r.items)
+      if (page >= r.page.totalPages || r.items.length === 0) break
+    }
+    return out
+  }
+
+  /** 按邮箱查账号：同邮箱每个工作空间一条。 */
+  async findAccountsByEmail(email: string): Promise<Sub2apiAccount[]> {
+    const page = await this.listAccounts({ search: email, pageSize: 100 })
+    return page.items.filter((i) => i.email?.toLowerCase() === email.toLowerCase())
+  }
+
+  /** 列出 sub2api 的 openai 分组（只读）。 */
+  async listGroups(): Promise<Sub2apiGroup[]> {
+    const body = await this.mustCall('/groups/all', '查询 sub2api 分组')
+    const items = (Array.isArray(body.data) ? body.data : []) as Record<string, unknown>[]
+    return items
+      .filter((g) => g.platform === 'openai')
+      .map((g) => ({
+        id: String(g.id),
+        name: String(g.name ?? ''),
+        enabled: g.status === 'active',
+        platform: String(g.platform),
+      }))
+  }
+
+  /** 列出全部代理（含绑定账号数，不含代理账号密码）。 */
+  async listProxies(): Promise<Sub2apiProxy[]> {
+    const body = await this.mustCall('/proxies/all?with_count=true', '查询 sub2api 代理')
+    const items = (Array.isArray(body.data) ? body.data : []) as Record<string, unknown>[]
+    return items.map((i) => ({
+      id: String(i.id),
+      name: String(i.name ?? ''),
+      endpoint: `${i.protocol}://${i.host}:${i.port}`,
+      enabled: i.status === 'active',
+      accountCount: Number(i.account_count ?? 0),
+    }))
+  }
+
+  /**
+   * 拉取名称以 prefix 开头且启用的代理，返回带登录信息的完整 URL（只在内存使用）。
+   * 代理密码来自 /proxies/all，不得写入日志。
+   */
+  async listProxiesWithAuth(prefix: string): Promise<Sub2apiProxyWithAuth[]> {
+    const body = await this.mustCall('/proxies/all', '查询 sub2api 代理')
+    const items = (Array.isArray(body.data) ? body.data : []) as Record<string, unknown>[]
+    return items
+      .filter((i) => String(i.name ?? '').startsWith(prefix) && i.status === 'active')
+      .map((i) => {
+        const auth = i.username ? `${encodeURIComponent(String(i.username))}:${encodeURIComponent(String(i.password ?? ''))}@` : ''
+        return {
+          id: String(i.id),
+          name: String(i.name),
+          endpoint: `${i.protocol}://${i.host}:${i.port}`,
+          enabled: true,
+          accountCount: 0,
+          url: `${i.protocol}://${auth}${i.host}:${i.port}`,
+        }
+      })
+  }
+
+  /**
+   * 读取一批账号的降智检测情况（性能汇总 + 是否有启用的质量检测计划），key 是账号 ID。
+   * 一次最多查 100 个账号；性能接口失败时抛出异常，调用方可忽略（降智列只是附加信息）。
+   * 质量计划接口失败时只当作「没有计划」。
+   */
+  async getDegradation(accountIds: string[]): Promise<Map<string, Sub2apiDegradation>> {
+    const out = new Map<string, Sub2apiDegradation>()
+    if (accountIds.length === 0) return out
+    const [perf, plans] = await Promise.all([
+      this.mustCall('/accounts/performance', '查询 sub2api 性能指标', {
+        method: 'POST',
+        body: JSON.stringify({ account_ids: accountIds.slice(0, 100).map(Number) }),
+      }),
+      this.call('/account-quality-plans').catch(() => null),
+    ])
+    // 质量计划接口直接返回数组（没有信封）
+    const planned = new Set<string>()
+    const raw = plans && plans.status === 200 ? (plans.body as unknown) : null
+    const list = (Array.isArray(raw) ? raw : []) as { account_id?: number; enabled?: boolean }[]
+    for (const p of list) if (p.enabled && p.account_id !== undefined) planned.add(String(p.account_id))
+    const data = perf.data
+    const items = (Array.isArray(data) ? data : Object.values((data ?? {}) as Record<string, unknown>)) as Record<string, unknown>[]
+    for (const i of items) {
+      const id = String(i.account_id)
+      out.set(id, {
+        percent: typeof i.degradation_percent === 'number' ? i.degradation_percent : null,
+        samples: Number(i.quality_samples ?? 0),
+        paused: Boolean(i.paused),
+        planEnabled: planned.has(id),
+      })
+    }
+    return out
+  }
+
+  /**
+   * 批量删除 sub2api 账号（不可恢复）。接口对部分失败也返回 HTTP 200，所以要读 errors：
+   * 「account not found」（账号已不存在）视为成功；其余失败抛出异常，并写明失败的账号 ID。
+   */
+  async deleteAccounts(accountIds: string[]): Promise<void> {
+    if (accountIds.length === 0) return
+    const body = await this.mustCall('/accounts/batch-delete', '删除 sub2api 账号', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids: accountIds.map(Number) }),
+    })
+    const errors = ((body.data ?? {}) as { errors?: { account_id?: number; error?: string }[] }).errors ?? []
+    const real = errors.filter((e) => !/not found/i.test(e.error ?? ''))
+    if (real.length > 0) {
+      const detail = real.slice(0, 3).map((e) => `#${e.account_id}：${scrub(e.error ?? '未知错误')}`).join('；')
+      throw new Error(`删除 sub2api 账号失败 ${real.length} 个（${detail}）`)
+    }
+  }
+
+  /** 给一批账号设置代理。失败时抛出异常。 */
+  async setProxy(accountIds: string[], proxyId: string): Promise<void> {
+    if (accountIds.length === 0) return
+    await this.mustCall('/accounts/bulk-update', '设置账号代理', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids: accountIds.map(Number), proxy_id: Number(proxyId) }),
+    })
+  }
+
+  /** 用新凭据更新已有账号，并恢复为 active、清除错误状态。失败时抛出异常。 */
+  async refreshCredentials(accountId: string, credentials: Record<string, unknown>): Promise<void> {
+    await this.mustCall(`/accounts/${accountId}`, '更新 sub2api 账号凭据', {
+      method: 'PUT',
+      body: JSON.stringify({ credentials, status: 'active' }),
+    })
+    // 清除错误状态：账号本来就没有错误时，该接口失败不影响结果
+    await this.call(`/accounts/${accountId}/clear-error`, { method: 'POST' }).catch(() => undefined)
+  }
+}
+
+function toAccount(i: Record<string, unknown>): Sub2apiAccount {
+  const cred = (i.credentials ?? {}) as Record<string, unknown>
+  const extra = (i.extra ?? {}) as Record<string, unknown>
+  const status = String(i.status ?? '')
+  const errorMessage = (i.error_message as string | null) || null
+  const email = (cred.email as string) || (extra.email as string) || (i.name as string) || null
+  return {
+    id: String(i.id),
+    email,
+    name: String(i.name ?? ''),
+    status,
+    errorMessage,
+    errorReason: status === 'error' ? classifyError(errorMessage) : null,
+    upstreamAccountId: (cred.chatgpt_account_id as string) || (extra.workspace_id as string) || null,
+    planType: String(cred.plan_type ?? ''),
+    outboundProxyId: i.proxy_id === null || i.proxy_id === undefined ? null : String(i.proxy_id),
+    enabled: status === 'active' && i.schedulable !== false,
+    schedulable: i.schedulable !== false,
+    priority: typeof i.priority === 'number' ? i.priority : null,
+    concurrency: typeof i.concurrency === 'number' ? i.concurrency : null,
+    currentConcurrency: typeof i.current_concurrency === 'number' ? i.current_concurrency : null,
+    hasRefreshToken: Boolean((i.credentials_status as { has_refresh_token?: boolean } | undefined)?.has_refresh_token),
+    addedAt: String(i.created_at ?? ''),
+  }
+}
+
+function errMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}

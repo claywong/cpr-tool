@@ -31,11 +31,8 @@ export interface AccountView {
   error: string | null
   attempts: number
   hasRt: boolean
-  cprAccountId: string | null
-  /** 上次导入时 cpr 记录的上游工作空间 ID，用于重新导入时固定空间 */
-  upstreamAccountId: string | null
-  /** 非致命提醒，例如 cpr 中出现同邮箱的多个账号 */
-  warning: string | null
+  /** sub2api 中该邮箱的账号 ID（每个工作空间一条），逗号分隔 */
+  sub2apiAccountIds: string | null
   createdAt: string
   updatedAt: string
 }
@@ -47,7 +44,6 @@ export interface AccountSecrets {
   mfaSecret: string
   rt: string | null
   status: AccountStatus
-  upstreamAccountId: string | null
 }
 
 export interface GuardStateRow {
@@ -95,9 +91,7 @@ interface AccountRow {
   status: AccountStatus
   error: string | null
   attempts: number
-  cpr_account_id: string | null
-  upstream_account_id: string | null
-  warning: string | null
+  sub2api_account_ids: string | null
   created_at: string
   updated_at: string
 }
@@ -111,9 +105,7 @@ const toView = (r: AccountRow): AccountView => ({
   error: r.error,
   attempts: r.attempts,
   hasRt: r.rt_enc !== null,
-  cprAccountId: r.cpr_account_id,
-  upstreamAccountId: r.upstream_account_id,
-  warning: r.warning,
+  sub2apiAccountIds: r.sub2api_account_ids,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 })
@@ -139,7 +131,7 @@ export class Repository {
         status TEXT NOT NULL DEFAULT 'pending',
         error TEXT,
         attempts INTEGER NOT NULL DEFAULT 0,
-        cpr_account_id TEXT,
+        sub2api_account_ids TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -179,8 +171,6 @@ export class Repository {
         PRIMARY KEY (job_id, account_id)
       );
     `)
-    this.addColumnIfMissing('accounts', 'upstream_account_id', 'TEXT')
-    this.addColumnIfMissing('accounts', 'warning', 'TEXT')
   }
 
   /** 旧库升级：缺列时补列（SQLite 不支持 ADD COLUMN IF NOT EXISTS）。 */
@@ -258,7 +248,7 @@ export class Repository {
     return Object.fromEntries(rows.map((r) => [r.status, r.c]))
   }
 
-  /** 按邮箱（不区分大小写）批量查本地账号，用于和 cpr 账号对照。 */
+  /** 按邮箱（不区分大小写）批量查本地账号，用于和 sub2api 账号对照。 */
   findByEmails(emails: string[]): Map<string, { id: number; status: AccountStatus }> {
     const out = new Map<string, { id: number; status: AccountStatus }>()
     const lowered = [...new Set(emails.map((e) => e.toLowerCase()))]
@@ -305,7 +295,6 @@ export class Repository {
       mfaSecret: this.crypto.decrypt(r.mfa_secret_enc),
       rt: r.rt_enc ? this.crypto.decrypt(r.rt_enc) : null,
       status: r.status,
-      upstreamAccountId: r.upstream_account_id,
     }
   }
 
@@ -317,30 +306,23 @@ export class Repository {
     this.db.prepare('UPDATE accounts SET attempts = attempts + 1, updated_at=? WHERE id=?').run(now(), id)
   }
 
+  /** 暂存授权结果（转换站导出的 JSON，含令牌）；导入成功后由 markImported 清除。 */
   saveRt(id: number, rt: string): void {
     this.db.prepare('UPDATE accounts SET rt_enc=?, updated_at=? WHERE id=?').run(this.crypto.encrypt(rt), now(), id)
   }
 
-  /** 导入成功：状态置 imported，并清除 RT 密文。 */
-  markImported(id: number, cprAccountId: string | null): void {
+  /** 导入成功：状态置 imported，并清除暂存的授权结果（含令牌）密文。 */
+  markImported(id: number, sub2apiAccountIds: string[]): void {
     this.db
-      .prepare(`UPDATE accounts SET status='imported', error=NULL, rt_enc=NULL, cpr_account_id=?, updated_at=? WHERE id=?`)
-      .run(cprAccountId, now(), id)
+      .prepare(`UPDATE accounts SET status='imported', error=NULL, rt_enc=NULL, sub2api_account_ids=?, updated_at=? WHERE id=?`)
+      .run(sub2apiAccountIds.join(',') || null, now(), id)
   }
 
-  /** 授权结果是 free 且已从 cpr 删除：不保留 cpr 账号 ID，不改上游空间记录。 */
+  /** 授权结果全是 free 空间，已按「清理 free」丢弃：不导入，不保留 sub2api 账号 ID。 */
   markFreeOnly(id: number, message: string): void {
     this.db
-      .prepare(`UPDATE accounts SET status='free_only', error=?, rt_enc=NULL, cpr_account_id=NULL, updated_at=? WHERE id=?`)
+      .prepare(`UPDATE accounts SET status='free_only', error=?, rt_enc=NULL, sub2api_account_ids=NULL, updated_at=? WHERE id=?`)
       .run(message, now(), id)
-  }
-
-  setUpstream(id: number, upstreamAccountId: string | null): void {
-    this.db.prepare('UPDATE accounts SET upstream_account_id=?, updated_at=? WHERE id=?').run(upstreamAccountId, now(), id)
-  }
-
-  setWarning(id: number, warning: string | null): void {
-    this.db.prepare('UPDATE accounts SET warning=?, updated_at=? WHERE id=?').run(warning, now(), id)
   }
 
   delete(id: number): boolean {
@@ -437,6 +419,12 @@ export class Repository {
 
   finishJob(jobId: number, status: JobStatus): void {
     this.db.prepare('UPDATE jobs SET status=?, finished_at=? WHERE id=?').run(status, now(), jobId)
+  }
+
+  /** 某个任务涉及的全部本地账号 ID。 */
+  jobAccountIds(jobId: number): number[] {
+    const rows = this.db.prepare('SELECT account_id FROM job_items WHERE job_id=?').all(jobId) as { account_id: number }[]
+    return rows.map((r) => r.account_id)
   }
 
   getJob(jobId: number): JobView | null {

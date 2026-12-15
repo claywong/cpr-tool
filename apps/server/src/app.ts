@@ -3,7 +3,7 @@ import Fastify, { type FastifyInstance } from 'fastify'
 import { timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import type { AuthSiteClient } from './clients/auth-site-client'
-import { CprClient } from './clients/cpr-client'
+import { Sub2apiClient } from './clients/sub2api-client'
 import type { AppConfig } from './config'
 import { FieldCrypto } from './db/crypto'
 import { Repository } from './db/repository'
@@ -27,7 +27,7 @@ export interface BuiltApp {
 export interface BuildOptions {
   config: AppConfig
   authSite: AuthSiteClient
-  cpr?: CprClient
+  sub2api?: Sub2apiClient
   /** 测试注入时钟 */
   now?: () => Date
 }
@@ -38,7 +38,7 @@ function safeEqual(a: string, b: string): boolean {
   return ba.length === bb.length && timingSafeEqual(ba, bb)
 }
 
-export async function buildApp({ config, authSite, cpr, now }: BuildOptions): Promise<BuiltApp> {
+export async function buildApp({ config, authSite, sub2api, now }: BuildOptions): Promise<BuiltApp> {
   const app = Fastify({ logger: { level: 'info', redact: ['req.headers.authorization', 'req.headers["x-api-key"]'] } })
   // 允许 Content-Type: application/json 但没有请求体（如 POST /api/guard/check、DELETE）。
   // Fastify 默认对这种请求返回 400 "Body cannot be empty"。
@@ -54,17 +54,17 @@ export async function buildApp({ config, authSite, cpr, now }: BuildOptions): Pr
   })
   const repo = new Repository(config.dbPath, new FieldCrypto(config.toolSecret))
   repo.recoverInterrupted()
-  const cprClient = cpr ?? new CprClient(config.cprUrl, config.cprAdminKey)
-  const importSettings = new ImportSettingsService(repo, cprClient)
+  const client = sub2api ?? new Sub2apiClient(config.sub2apiUrl, config.sub2apiAdminKey)
+  const importSettings = new ImportSettingsService(repo, client)
   const runner = new JobRunner(
     repo,
-    cprClient,
+    client,
     authSite,
     { batchSize: config.batchSize, batchTimeoutMs: config.batchTimeoutMs },
     importSettings,
   )
 
-  const guard = new GuardService(repo, cprClient, runner, importSettings, now)
+  const guard = new GuardService(repo, client, runner, now)
 
   // D10：设置 TOOL_TOKEN 后，所有 /api/* 要求 Bearer 令牌（SSE 可用 ?token=）。
   if (config.toolToken) {
@@ -80,7 +80,7 @@ export async function buildApp({ config, authSite, cpr, now }: BuildOptions): Pr
     })
   }
 
-  registerApi(app, { repo, cpr: cprClient, runner, importSettings })
+  registerApi(app, { repo, sub2api: client, runner, importSettings })
   registerGuardApi(app, guard, repo)
 
   if (existsSync(config.publicDir)) {

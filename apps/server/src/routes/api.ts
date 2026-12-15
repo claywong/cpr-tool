@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply } from 'fastify'
-import type { CprClient } from '../clients/cpr-client'
+import type { Sub2apiClient } from '../clients/sub2api-client'
 import { ACCOUNT_STATUSES, type AccountStatus, type Repository } from '../db/repository'
 import { removeAccounts } from '../services/account-removal'
 import { parseAccountLines } from '../lib/parse-accounts'
@@ -12,7 +12,7 @@ import { JobAlreadyRunningError, NothingToRunError, type JobEvent, type JobRunne
  */
 export interface ApiDeps {
   repo: Repository
-  cpr: CprClient
+  sub2api: Sub2apiClient
   runner: JobRunner
   importSettings: ImportSettingsService
 }
@@ -25,10 +25,18 @@ function fail(reply: FastifyReply, status: number, message: string) {
 
 const isStatus = (v: unknown): v is AccountStatus => ACCOUNT_STATUSES.includes(v as AccountStatus)
 
-export function registerApi(app: FastifyInstance, { repo, cpr, runner, importSettings }: ApiDeps): void {
+export function registerApi(app: FastifyInstance, { repo, sub2api, runner, importSettings }: ApiDeps): void {
+  /** 返回 ids 中属于运行中任务的账号邮箱；没有运行中的任务时返回空数组。 */
+  function busyEmails(ids: number[]): string[] {
+    const jobId = runner.currentJobId()
+    if (jobId === null) return []
+    const inJob = new Set(repo.jobAccountIds(jobId))
+    return ids.filter((id) => inJob.has(id)).map((id) => repo.getView(id)?.email ?? `#${id}`)
+  }
+
   app.get('/api/health', async () => {
-    const ping = await cpr.ping()
-    return ok({ version: '0.1.0', cpr: ping, counts: repo.counts(), runningJobId: runner.currentJobId() })
+    const ping = await sub2api.ping()
+    return ok({ version: '0.1.0', sub2api: ping, counts: repo.counts(), runningJobId: runner.currentJobId() })
   })
 
   app.get('/api/accounts', async (req, reply) => {
@@ -43,23 +51,35 @@ export function registerApi(app: FastifyInstance, { repo, cpr, runner, importSet
     return ok({ ...result, counts: repo.counts() })
   })
 
-  app.get('/api/cpr/accounts', async (req, reply) => {
-    const q = req.query as { search?: string; page?: string; pageSize?: string }
+  app.get('/api/sub2api/accounts', async (req, reply) => {
+    const q = req.query as { search?: string; page?: string; pageSize?: string; sortBy?: string; sortOrder?: string }
+    if (q.sortBy !== undefined && q.sortBy !== 'priority' && q.sortBy !== 'created_at') return fail(reply, 400, 'sortBy 只支持 priority、created_at')
+    if (q.sortOrder !== undefined && q.sortOrder !== 'asc' && q.sortOrder !== 'desc') return fail(reply, 400, 'sortOrder 取值不合法')
     try {
-      const page = await cpr.listAccounts({
+      const page = await sub2api.listAccounts({
         search: q.search,
+        // 缺省：优先级从小到大
+        sortBy: q.sortBy ?? 'priority',
+        sortOrder: q.sortOrder === 'desc' ? 'desc' : 'asc',
         page: q.page ? Number(q.page) : undefined,
         pageSize: q.pageSize ? Number(q.pageSize) : undefined,
       })
-      // 邮箱能对上本地账号的，附上本地账号 ID 与状态，前端据此显示「导入」按钮
+      // 邮箱能对上本地账号的，附上本地账号 ID 与状态，前端据此显示「重新导入」按钮
       const local = repo.findByEmails(page.items.flatMap((i) => (i.email ? [i.email] : [])))
+      // 降智检测情况只是附加信息：查询失败时该列显示「—」，不影响账号列表
+      const degradation = await sub2api.getDegradation(page.items.map((i) => i.id)).catch(() => null)
       const items = page.items.map((i) => {
         const hit = i.email ? local.get(i.email.toLowerCase()) : undefined
-        return { ...i, localAccountId: hit?.id ?? null, localStatus: hit?.status ?? null }
+        return {
+          ...i,
+          degradation: degradation?.get(i.id) ?? null,
+          localAccountId: hit?.id ?? null,
+          localStatus: hit?.status ?? null,
+        }
       })
       return ok({ ...page, items })
     } catch (e) {
-      return fail(reply, 502, e instanceof Error ? e.message : '查询 cpr 失败')
+      return fail(reply, 502, e instanceof Error ? e.message : '查询 sub2api 失败')
     }
   })
 
@@ -75,13 +95,13 @@ export function registerApi(app: FastifyInstance, { repo, cpr, runner, importSet
     }
   })
 
-  /** 可选的分组与代理（来自 cpr，只读）。 */
-  app.get('/api/cpr/options', async (_req, reply) => {
+  /** 可选的分组与代理（来自 sub2api，只读）。 */
+  app.get('/api/sub2api/options', async (_req, reply) => {
     try {
-      const [groups, proxies] = await Promise.all([cpr.listGroups(), cpr.listProxies()])
+      const [groups, proxies] = await Promise.all([sub2api.listGroups(), sub2api.listProxies()])
       return ok({ groups, proxies })
     } catch (e) {
-      return fail(reply, 502, e instanceof Error ? e.message : '查询 cpr 失败')
+      return fail(reply, 502, e instanceof Error ? e.message : '查询 sub2api 失败')
     }
   })
 
@@ -97,45 +117,52 @@ export function registerApi(app: FastifyInstance, { repo, cpr, runner, importSet
     return ok({ added, addedIds, skipped })
   })
 
-  /** 批量删除本地账号；deleteCpr 为 true 时同步删除 cpr 中同邮箱的账号。 */
+  /** 删除 sub2api 中的账号（单个或多个，不可恢复）。ids 是 sub2api 账号 ID。任务运行中不允许。 */
+  app.post('/api/sub2api/accounts/delete', async (req, reply) => {
+    const ids = ((req.body ?? {}) as { ids?: unknown }).ids
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 500 || !ids.every((i) => typeof i === 'string' && /^\d+$/.test(i))) {
+      return fail(reply, 400, 'ids 必须是 1–500 个 sub2api 账号 ID（数字字符串）')
+    }
+    if (runner.currentJobId() !== null) return fail(reply, 409, '任务运行中，暂不能删除 sub2api 账号')
+    try {
+      await sub2api.deleteAccounts([...new Set(ids as string[])])
+      return ok({ deleted: new Set(ids as string[]).size })
+    } catch (e) {
+      return fail(reply, 502, e instanceof Error ? e.message : '删除 sub2api 账号失败')
+    }
+  })
+
+  /** 批量删除本地账号；deleteRemote 为 true 时同步删除 sub2api 中同邮箱的账号。 */
   app.post('/api/accounts/delete', async (req, reply) => {
-    const body = (req.body ?? {}) as { ids?: unknown; deleteCpr?: unknown }
+    const body = (req.body ?? {}) as { ids?: unknown; deleteRemote?: unknown }
     const ids = body.ids
     if (!Array.isArray(ids) || ids.length === 0 || ids.length > 500 || !ids.every(Number.isInteger)) {
       return fail(reply, 400, 'ids 必须是 1–500 个整数')
     }
-    if (body.deleteCpr !== undefined && typeof body.deleteCpr !== 'boolean') return fail(reply, 400, 'deleteCpr 必须是布尔值')
-    if (runner.currentJobId() !== null) return fail(reply, 409, '任务运行中，暂不能删除账号')
+    if (body.deleteRemote !== undefined && typeof body.deleteRemote !== 'boolean') return fail(reply, 400, 'deleteRemote 必须是布尔值')
+    const busy = busyEmails(ids as number[])
+    if (busy.length > 0) return fail(reply, 409, `这些账号正在运行中的任务里，暂不能删除：${busy.join('、')}`)
     try {
-      return ok(await removeAccounts(repo, cpr, ids as number[], body.deleteCpr === true))
+      return ok(await removeAccounts(repo, sub2api, ids as number[], body.deleteRemote === true))
     } catch (e) {
-      return fail(reply, 502, `同步删除 cpr 账号失败，本地账号未删除：${e instanceof Error ? e.message : String(e)}`)
+      return fail(reply, 502, `同步删除 sub2api 账号失败，本地账号未删除：${e instanceof Error ? e.message : String(e)}`)
     }
   })
 
   app.delete('/api/accounts/:id', async (req, reply) => {
     const id = Number((req.params as { id: string }).id)
     if (!Number.isInteger(id)) return fail(reply, 400, 'id 不合法')
-    if (runner.currentJobId() !== null) return fail(reply, 409, '任务运行中，暂不能删除账号')
+    const busy = busyEmails([id])
+    if (busy.length > 0) return fail(reply, 409, `该账号正在运行中的任务里，暂不能删除：${busy.join('、')}`)
     return repo.delete(id) ? ok(null) : fail(reply, 404, '账号不存在')
   })
 
   app.post('/api/jobs', async (req, reply) => {
-    const body = (req.body ?? {}) as {
-      accountIds?: unknown
-      statuses?: unknown
-      retryCount?: unknown
-      workspaceId?: unknown
-    }
+    const body = (req.body ?? {}) as { accountIds?: unknown; statuses?: unknown }
     const ids = Array.isArray(body.accountIds) && body.accountIds.every(Number.isInteger) ? (body.accountIds as number[]) : undefined
     const statuses = Array.isArray(body.statuses) && body.statuses.every(isStatus) ? (body.statuses as AccountStatus[]) : undefined
-    const retryCount = body.retryCount === undefined ? undefined : Number(body.retryCount)
-    if (retryCount !== undefined && !(Number.isInteger(retryCount) && retryCount >= 0 && retryCount <= 3)) {
-      return fail(reply, 400, 'retryCount 必须是 0–3 的整数')
-    }
-    const workspaceId = typeof body.workspaceId === 'string' && body.workspaceId.trim() ? body.workspaceId.trim() : undefined
     try {
-      const jobId = runner.start({ ids, statuses, retryCount, workspaceId })
+      const jobId = runner.start({ ids, statuses })
       return ok({ jobId })
     } catch (e) {
       if (e instanceof JobAlreadyRunningError) return fail(reply, 409, e.message)

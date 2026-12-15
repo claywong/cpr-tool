@@ -1,47 +1,136 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { buildApp, type BuiltApp } from '../src/app'
 import type { AuthSiteClient } from '../src/clients/auth-site-client'
-import { CprClient } from '../src/clients/cpr-client'
+import { Sub2apiClient } from '../src/clients/sub2api-client'
 import type { AppConfig } from '../src/config'
-import { startFakeCpr, type FakeCpr } from './fake-cpr'
+import { stubAuthSite } from './fake-auth-site'
+import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
 
-/** 授权站桩：不启动浏览器，按邮箱返回固定 RT。 */
-const stubAuth: AuthSiteClient = {
-  authorizeBatch: async (accounts) =>
-    accounts.map((a) => ({ email: a.email, status: 'success' as const, refreshToken: `rt_fake_${a.email.split('@')[0]}_0123456789` })),
-}
+/**
+ * HTTP 接口：sub2api 账号对照、分组与代理选项、导入配置、批量删除、重新导入。
+ * @author wangzhong
+ */
+const baseConfig = (url: string): AppConfig => ({
+  sub2apiUrl: url, sub2apiAdminKey: 'KEY', toolSecret: Buffer.alloc(32, 5), toolToken: null,
+  host: '127.0.0.1', port: 0, authSiteUrl: 'unused', batchSize: 10, batchTimeoutMs: 5000,
+  headless: true, dbPath: ':memory:', publicDir: '/nonexistent',
+})
 
-describe('API：cpr 账号与本地账号对照、重新导入', () => {
-  let cpr: FakeCpr
+describe('API：sub2api 账号与本地账号对照、重新导入', () => {
+  let fake: FakeSub2api
   let built: BuiltApp
   beforeEach(async () => {
-    cpr = await startFakeCpr('KEY')
-    const config: AppConfig = {
-      cprUrl: cpr.url, cprAdminKey: 'KEY', toolSecret: Buffer.alloc(32, 5), toolToken: null,
-      host: '127.0.0.1', port: 0, authSiteUrl: 'unused', batchSize: 10, batchTimeoutMs: 5000,
-      headless: true, dbPath: ':memory:', publicDir: '/nonexistent',
-    }
-    built = await buildApp({ config, authSite: stubAuth, cpr: new CprClient(cpr.url, 'KEY', { retries: 0 }) })
+    fake = await startFakeSub2api('KEY')
+    built = await buildApp({
+      config: baseConfig(fake.url),
+      authSite: stubAuthSite(),
+      sub2api: new Sub2apiClient(fake.url, 'KEY', { retries: 0 }),
+    })
   })
   afterEach(async () => {
     await built.app.close()
-    await cpr.close()
+    await fake.close()
   })
 
-  const json = async (method: 'GET' | 'POST', url: string, payload?: unknown) =>
+  const json = async (method: 'GET' | 'POST' | 'PUT', url: string, payload?: unknown) =>
     (await built.app.inject({ method, url, payload: payload as object | undefined })).json()
 
-  it('cpr 账号邮箱匹配本地账号时返回 localAccountId，否则为 null', async () => {
-    // cpr 中已有 alice 与 bob；本地只有 alice
-    const c = new CprClient(cpr.url, 'KEY')
-    await c.importRefreshToken('rt_fake_alice_0123456789')
-    await c.importRefreshToken('rt_fake_bob_0123456789')
+  it('健康检查返回 sub2api 连通状态', async () => {
+    const res = await json('GET', '/api/health')
+    expect(res.data.sub2api).toEqual({ ok: true, message: 'OK' })
+  })
+
+  it('sub2api 账号邮箱匹配本地账号时返回 localAccountId，否则为 null', async () => {
+    fake.seed('alice@example.com')
+    fake.seed('bob@example.com')
     await json('POST', '/api/accounts/import-text', { text: 'Alice@example.com----pw----MFA' })
 
-    const res = await json('GET', '/api/cpr/accounts')
+    const res = await json('GET', '/api/sub2api/accounts')
     const byEmail = Object.fromEntries(res.data.items.map((i: { email: string }) => [i.email, i]))
     expect(byEmail['alice@example.com']).toMatchObject({ localAccountId: 1, localStatus: 'pending' })
     expect(byEmail['bob@example.com']).toMatchObject({ localAccountId: null, localStatus: null })
+  })
+
+  it('/api/sub2api/accounts 按优先级排序（升序、降序），非法排序参数返回 400', async () => {
+    fake.seed('a@example.com', { priority: 30 })
+    fake.seed('b@example.com', { priority: 10 })
+    fake.seed('c@example.com', { priority: 20 })
+    const order = async (q: string) => (await json('GET', `/api/sub2api/accounts?${q}`)).data.items.map((i: { priority: number }) => i.priority)
+    expect(await order('sortBy=priority&sortOrder=asc')).toEqual([10, 20, 30])
+    expect(await order('sortBy=priority&sortOrder=desc')).toEqual([30, 20, 10])
+    expect(await order('')).toEqual([10, 20, 30]) // 不带参数：默认优先级从小到大
+    // 添加时间排序
+    fake.accounts[0].created_at = '2026-03-01T00:00:00+08:00'
+    fake.accounts[1].created_at = '2026-01-01T00:00:00+08:00'
+    fake.accounts[2].created_at = '2026-02-01T00:00:00+08:00'
+    const emails = async (q: string) => (await json('GET', `/api/sub2api/accounts?${q}`)).data.items.map((i: { email: string }) => i.email)
+    expect(await emails('sortBy=created_at&sortOrder=asc')).toEqual(['b@example.com', 'c@example.com', 'a@example.com'])
+    expect(await emails('sortBy=created_at&sortOrder=desc')).toEqual(['a@example.com', 'c@example.com', 'b@example.com'])
+    expect((await json('GET', '/api/sub2api/accounts?sortBy=name')).code).toBe(40001)
+    expect((await json('GET', '/api/sub2api/accounts?sortBy=priority&sortOrder=up')).code).toBe(40001)
+  })
+
+  it('删除 sub2api 账号：单个、多个；已不存在视为成功；部分失败返回 502；非法 ID 返回 400', async () => {
+    const a = fake.seed('a@example.com')
+    const b = fake.seed('b@example.com')
+    const c = fake.seed('c@example.com')
+    const del = (ids: unknown) => json('POST', '/api/sub2api/accounts/delete', { ids })
+
+    expect((await del([String(a.id)])).data).toEqual({ deleted: 1 })
+    expect(fake.accounts.map((x) => x.id)).toEqual([b.id, c.id])
+    expect((await del([String(a.id)])).code).toBe(200) // 已不存在：视为成功
+    expect((await del([String(b.id), String(c.id)])).data).toEqual({ deleted: 2 })
+    expect(fake.accounts).toEqual([])
+
+    fake.deleteErrorIds.push(99)
+    const r = await del(['99'])
+    expect(r.code).toBe(50201)
+    expect(r.message).toContain('#99')
+    for (const bad of [[], 'x', ['1x'], [1], Array.from({ length: 501 }, (_, i) => String(i + 1))]) {
+      expect((await del(bad)).code).toBe(40001)
+    }
+  })
+
+  it('账号列表附带降智检测情况：未检测 / 无数据 / 正常 / 降智；性能接口失败时为 null', async () => {
+    const none = fake.seed('none@example.com')
+    const planned = fake.seed('planned@example.com')
+    const good = fake.seed('good@example.com')
+    const bad = fake.seed('bad@example.com')
+    fake.qualityPlans.push({ account_id: planned.id, enabled: true }, { account_id: good.id, enabled: true }, { account_id: bad.id, enabled: true })
+    fake.performance[good.id] = { degradation_percent: 0, quality_samples: 3 }
+    fake.performance[bad.id] = { degradation_percent: 33.3, quality_samples: 3, paused: true }
+
+    const byEmail = async () => Object.fromEntries((await json('GET', '/api/sub2api/accounts')).data.items.map((i: { email: string }) => [i.email, i]))
+    let r = await byEmail()
+    expect(r['none@example.com'].degradation).toEqual({ percent: null, samples: 0, paused: false, planEnabled: false })
+    expect(r['planned@example.com'].degradation).toEqual({ percent: null, samples: 0, paused: false, planEnabled: true })
+    expect(r['good@example.com'].degradation).toEqual({ percent: 0, samples: 3, paused: false, planEnabled: true })
+    expect(r['bad@example.com'].degradation).toEqual({ percent: 33.3, samples: 3, paused: true, planEnabled: true })
+    expect(none.id).toBeGreaterThan(0)
+
+    fake.failPerformance = true
+    r = await byEmail()
+    expect(r['good@example.com'].degradation).toBeNull() // 附加信息失败不影响列表
+    expect(Object.keys(r)).toHaveLength(4)
+  })
+
+  it('/api/sub2api/options 返回 openai 分组与代理（不含代理密码）', async () => {
+    const res = await json('GET', '/api/sub2api/options')
+    expect(res.data.groups.map((g: { id: string }) => g.id)).toEqual(['2', '7'])
+    expect(res.data.proxies.map((p: { id: string }) => p.id)).toContain('11')
+    expect(JSON.stringify(res)).not.toMatch(/wspass|wsuser/)
+  })
+
+  it('导入配置：读取默认值、保存、非法输入返回 400、未知分组返回 400', async () => {
+    expect((await json('GET', '/api/settings')).data).toMatchObject({ groupIds: [], proxyMode: 'none', reuseProxy: true })
+    const saved = await json('PUT', '/api/settings', { groupIds: ['2'], priority: 5 })
+    expect(saved.data).toMatchObject({ groupIds: ['2'], priority: 5 })
+    expect((await json('GET', '/api/settings')).data.groupIds).toEqual(['2'])
+    const bad = await built.app.inject({ method: 'PUT', url: '/api/settings', payload: { priority: 0 } })
+    expect(bad.statusCode).toBe(400)
+    const unknown = await built.app.inject({ method: 'PUT', url: '/api/settings', payload: { groupIds: ['999'] } })
+    expect(unknown.statusCode).toBe(400)
+    expect(unknown.json().message).toContain('不存在这些分组')
   })
 
   describe('批量删除本地账号', () => {
@@ -50,41 +139,40 @@ describe('API：cpr 账号与本地账号对照、重新导入', () => {
     const localEmails = async () => (await json('GET', '/api/accounts')).data.items.map((i: { email: string }) => i.email).sort()
 
     beforeEach(async () => {
-      const c = new CprClient(cpr.url, 'KEY')
-      await c.importRefreshToken('rt_fake_alice_0123456789')
-      cpr.directory.push({ id: 'acct_alice_free', email: 'alice@example.com', accountId: 'ws_free', planTypeDisplay: 'Free', status: 'normal' })
-      await c.importRefreshToken('rt_fake_bob_0123456789')
+      fake.seed('alice@example.com', { workspace: 'ws_a1' })
+      fake.seed('alice@example.com', { workspace: 'ws_a2' }) // 同邮箱两个工作空间
+      fake.seed('bob@example.com')
       await json('POST', '/api/accounts/import-text', { text: 'alice@example.com----pw----MFA\nbob@example.com----pw----MFA\ncarol@example.com----pw----MFA' })
     })
 
-    it('只删本地：cpr 不受影响', async () => {
+    it('只删本地：sub2api 不受影响', async () => {
       const r = await del({ ids: [1, 2] })
-      expect(r.data).toEqual({ removed: 2, cprRemoved: 0 })
+      expect(r.data).toEqual({ removed: 2, sub2apiRemoved: 0 })
       expect(await localEmails()).toEqual(['carol@example.com'])
-      expect(cpr.deleted).toEqual([])
+      expect(fake.deleted).toEqual([])
     })
 
-    it('同步删除 cpr：删除同邮箱的全部 cpr 账号，其他邮箱不动', async () => {
-      const r = await del({ ids: [1], deleteCpr: true })
-      expect(r.data).toEqual({ removed: 1, cprRemoved: 2 }) // alice 在 cpr 有 2 条
-      expect(cpr.directory.map((d) => d.email)).toEqual(['bob@example.com'])
+    it('同步删除 sub2api：删除同邮箱的全部账号（含各工作空间），其他邮箱不动', async () => {
+      const r = await del({ ids: [1], deleteRemote: true })
+      expect(r.data).toEqual({ removed: 1, sub2apiRemoved: 2 })
+      expect(fake.accounts.map((a) => a.name)).toEqual(['bob@example.com'])
       expect(await localEmails()).toEqual(['bob@example.com', 'carol@example.com'])
     })
 
-    it('本地账号在 cpr 里没有账号：cprRemoved 为 0', async () => {
-      const r = await del({ ids: [3], deleteCpr: true })
-      expect(r.data).toEqual({ removed: 1, cprRemoved: 0 })
+    it('本地账号在 sub2api 里没有账号：sub2apiRemoved 为 0', async () => {
+      const r = await del({ ids: [3], deleteRemote: true })
+      expect(r.data).toEqual({ removed: 1, sub2apiRemoved: 0 })
     })
 
-    it('cpr 删除失败：本地账号保持不变', async () => {
-      cpr.failDelete = true
-      const res = await built.app.inject({ method: 'POST', url: '/api/accounts/delete', payload: { ids: [1], deleteCpr: true } })
+    it('sub2api 删除失败：本地账号保持不变', async () => {
+      fake.failDelete = true
+      const res = await built.app.inject({ method: 'POST', url: '/api/accounts/delete', payload: { ids: [1], deleteRemote: true } })
       expect(res.statusCode).toBe(502)
       expect(await localEmails()).toEqual(['alice@example.com', 'bob@example.com', 'carol@example.com'])
     })
 
     it('参数不合法返回 400', async () => {
-      for (const payload of [{}, { ids: [] }, { ids: ['a'] }, { ids: [1], deleteCpr: 'yes' }]) {
+      for (const payload of [{}, { ids: [] }, { ids: ['a'] }, { ids: [1], deleteRemote: 'yes' }]) {
         const res = await built.app.inject({ method: 'POST', url: '/api/accounts/delete', payload })
         expect(res.statusCode).toBe(400)
       }
@@ -114,17 +202,73 @@ describe('API：cpr 账号与本地账号对照、重新导入', () => {
     expect(again.data.skipped).toHaveLength(1)
   })
 
-  it('对已导入的本地账号再次运行：重新授权并导入，cpr 请求再次发出', async () => {
+  it('启动任务：不带参数运行待处理账号；对已导入账号再次运行只更新凭据，不新建账号', async () => {
     await json('POST', '/api/accounts/import-text', { text: 'alice@example.com----pw----MFA' })
-    await json('POST', '/api/jobs', {})
+    const first = await json('POST', '/api/jobs', {})
+    expect(first.code).toBe(200)
     await built.runner.whenIdle()
-    expect((await json('GET', '/api/accounts')).data.items[0].status).toBe('imported')
+    expect((await json('GET', '/api/accounts')).data.items[0]).toMatchObject({ status: 'imported', sub2apiAccountIds: '1' })
+    expect(fake.accounts).toHaveLength(1)
 
-    // 按钮对应的请求：只针对这一个账号
+    // sub2api 里的账号变成 error 后，「重新导入」才会授权并更新
+    fake.accounts[0].status = 'error'
+    fake.accounts[0].error_message = 'Token revoked'
+    // 「重新导入」按钮对应的请求：只针对这一个账号
     const started = await json('POST', '/api/jobs', { accountIds: [1] })
     expect(started.code).toBe(200)
     await built.runner.whenIdle()
-    expect(cpr.imports).toHaveLength(2)
+    expect(fake.accounts).toHaveLength(1)
+    expect(fake.updates).toHaveLength(1)
     expect((await json('GET', '/api/accounts')).data.items[0]).toMatchObject({ status: 'imported', attempts: 2 })
+  })
+})
+
+describe('API：任务运行中删除账号', () => {
+  let fake: FakeSub2api
+  let built: BuiltApp
+  let release: () => void
+  beforeEach(async () => {
+    fake = await startFakeSub2api('KEY')
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    // 授权被卡住，任务一直处于运行中
+    const blockingAuth: AuthSiteClient = {
+      authorizeBatch: async (accounts, opts) => {
+        await gate
+        return stubAuthSite().authorizeBatch(accounts, opts)
+      },
+    }
+    built = await buildApp({
+      config: baseConfig(fake.url),
+      authSite: blockingAuth,
+      sub2api: new Sub2apiClient(fake.url, 'KEY', { retries: 0 }),
+    })
+  })
+  afterEach(async () => {
+    release()
+    await built.runner.whenIdle()
+    await built.app.close()
+    await fake.close()
+  })
+
+  it('只拦截属于运行中任务的账号，其他账号可以删除', async () => {
+    const post = async (url: string, payload: unknown) =>
+      built.app.inject({ method: 'POST', url, payload: payload as object })
+    await post('/api/accounts/import-text', { text: 'a@example.com----p----M\nb@example.com----p----M' })
+    const started = await post('/api/jobs', { accountIds: [1] })
+    expect(started.statusCode).toBe(200)
+
+    // 账号 1 在任务里：批量与单个删除都返回 409，且不删除
+    const blockedBatch = await post('/api/accounts/delete', { ids: [1, 2] })
+    expect(blockedBatch.statusCode).toBe(409)
+    expect(blockedBatch.json().message).toContain('a@example.com')
+    const blockedOne = await built.app.inject({ method: 'DELETE', url: '/api/accounts/1' })
+    expect(blockedOne.statusCode).toBe(409)
+
+    // 账号 2 不在任务里：可以删除
+    const okBatch = await post('/api/accounts/delete', { ids: [2] })
+    expect(okBatch.statusCode).toBe(200)
+    expect(okBatch.json().data).toEqual({ removed: 1, sub2apiRemoved: 0 })
+    const list = (await built.app.inject({ method: 'GET', url: '/api/accounts' })).json()
+    expect(list.data.items.map((i: { email: string }) => i.email)).toEqual(['a@example.com'])
   })
 })

@@ -1,71 +1,75 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { buildApp, type BuiltApp } from '../src/app'
-import type { AuthOptions, AuthSiteClient } from '../src/clients/auth-site-client'
-import { CprClient } from '../src/clients/cpr-client'
+import { Sub2apiClient } from '../src/clients/sub2api-client'
 import type { AppConfig } from '../src/config'
 import { GuardSettingsError } from '../src/services/guard'
-import { startFakeCpr, type FakeCpr } from './fake-cpr'
+import { stubAuthSite } from './fake-auth-site'
+import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
 
-type Row = NonNullable<FakeCpr['accountRows']>[number]
-const row = (email: string, status = 'normal', errorReason: string | null = null, accountId: string | null = 'ws-1'): Row => ({
-  id: `acct_${email.split('@')[0]}`, email, status, errorReason, accountId,
-})
+/**
+ * 守护：检查 sub2api 中 error 状态的账号，对本地有凭据的邮箱自动重新导入。
+ * 错误原因由 error_message 归类（Token revoked → credential_invalid 等）。
+ * @author wangzhong
+ */
+const REVOKED = 'Token revoked (401): Encountered invalidated oauth token'
 
-describe('守护与固定工作空间', () => {
-  let cpr: FakeCpr
+describe('守护', () => {
+  let fake: FakeSub2api
   let built: BuiltApp
-  let authCalls: { emails: string[]; opts: AuthOptions }[]
+  let authCalls: { emails: string[]; proxyPool: string[] }[]
   let clock: Date
-
-  const stubAuth: AuthSiteClient = {
-    authorizeBatch: async (accounts, opts) => {
-      authCalls.push({ emails: accounts.map((a) => a.email), opts })
-      return accounts.map((a) => ({ email: a.email, status: 'success' as const, refreshToken: `rt_fake_${a.email.split('@')[0]}_0123456789` }))
-    },
-  }
 
   beforeEach(async () => {
     authCalls = []
     clock = new Date('2026-12-02T10:00:00Z')
-    cpr = await startFakeCpr('KEY')
+    fake = await startFakeSub2api('KEY')
     const config: AppConfig = {
-      cprUrl: cpr.url, cprAdminKey: 'KEY', toolSecret: Buffer.alloc(32, 5), toolToken: null, host: '127.0.0.1', port: 0,
+      sub2apiUrl: fake.url, sub2apiAdminKey: 'KEY', toolSecret: Buffer.alloc(32, 5), toolToken: null, host: '127.0.0.1', port: 0,
       authSiteUrl: 'unused', batchSize: 10, batchTimeoutMs: 5000, headless: true, dbPath: ':memory:', publicDir: '/nonexistent',
     }
-    built = await buildApp({ config, authSite: stubAuth, cpr: new CprClient(cpr.url, 'KEY', { retries: 0 }), now: () => clock })
+    built = await buildApp({
+      config,
+      authSite: stubAuthSite(authCalls),
+      sub2api: new Sub2apiClient(fake.url, 'KEY', { retries: 0 }),
+      now: () => clock,
+    })
   })
   afterEach(async () => {
     await built.app.close()
-    await cpr.close()
+    await fake.close()
   })
 
   const addLocal = (...emails: string[]) =>
     built.repo.addMany(emails.map((email) => ({ email, password: 'pw', mfaSecret: 'MFA' })))
   const enable = (mode: 'dry_run' | 'auto', extra: object = {}) => built.guard.saveSettings({ enabled: true, mode, ...extra })
-  const pin = (on: boolean) => built.app.inject({ method: 'PUT', url: '/api/settings', payload: { pinWorkspace: on } })
   const decisions = (r: Awaited<ReturnType<typeof built.guard.tick>>) => Object.fromEntries(r.candidates.map((c) => [c.email, c.decision]))
+  /** 放入一个出错账号；用不同的工作空间，重新导入后新建的账号不会清掉它的错误状态 */
+  const broken = (email: string, message = REVOKED, workspace = 'ws_old') =>
+    fake.seed(email, { status: 'error', errorMessage: message, workspace })
 
   it('干跑：满足条件的账号只记录「将会重新导入」，不启动任务', async () => {
     addLocal('a@example.com')
-    cpr.accountRows = [row('a@example.com', 'error', 'access_token_expired')]
+    broken('a@example.com', 'access_token_expired')
     enable('dry_run')
     const r = await built.guard.tick()
     expect(decisions(r)).toEqual({ 'a@example.com': 'would_reimport' })
+    expect(r.candidates[0]).toMatchObject({ reason: 'access_token_expired', sub2apiAccountId: '1' })
     expect(built.runner.currentJobId()).toBeNull()
-    expect(cpr.imports).toHaveLength(0)
+    expect(authCalls).toHaveLength(0)
     expect(built.repo.listGuardEvents().map((e) => e.kind)).toContain('would_reimport')
   })
 
   it('检查完成日志：启动后第一次和 error 数量变化时记录，无变化不记录；摘要落库', async () => {
     const checks = () => built.repo.listGuardEvents().filter((e) => e.kind === 'check')
-    cpr.accountRows = [row('a@example.com')]
+    fake.seed('a@example.com')
     enable('dry_run')
     await built.guard.tick()
     expect(checks()).toHaveLength(1)
-    expect(checks()[0].message).toContain('cpr 共 1 个账号，error 0 个')
+    expect(checks()[0].message).toContain('sub2api 共 1 个账号，error 0 个')
     await built.guard.tick()
     expect(checks()).toHaveLength(1) // 无变化
-    cpr.accountRows = [row('a@example.com', 'error', 'account_banned')]
+    fake.accounts[0].status = 'error'
+    fake.accounts[0].error_message = 'account_deactivated'
     await built.guard.tick()
     expect(checks()).toHaveLength(2)
     expect(checks()[0].message).toContain('error 1 个，上一轮 0 个')
@@ -74,12 +78,10 @@ describe('守护与固定工作空间', () => {
 
   it('分类：被封只告警、无本地账号、原因不在名单、正常账号不处理', async () => {
     addLocal('banned@example.com', 'odd@example.com')
-    cpr.accountRows = [
-      row('banned@example.com', 'error', 'account_banned'),
-      row('nolocal@example.com', 'error', 'credential_invalid'),
-      row('odd@example.com', 'error', null),
-      row('fine@example.com'),
-    ]
+    broken('banned@example.com', 'account_deactivated: banned')
+    broken('nolocal@example.com')
+    broken('odd@example.com', 'upstream timeout')
+    fake.seed('fine@example.com')
     enable('dry_run')
     const r = await built.guard.tick()
     expect(decisions(r)).toEqual({
@@ -89,26 +91,38 @@ describe('守护与固定工作空间', () => {
     expect(built.repo.listGuardEvents().filter((e) => e.kind === 'alert')).toHaveLength(1)
   })
 
-  it('自动模式必须先开启固定工作空间，非法原因被拒绝', () => {
-    expect(() => enable('auto')).toThrow(GuardSettingsError)
+  it('同邮箱多个 error 账号（多个工作空间）合并为一个候选', async () => {
+    addLocal('a@example.com')
+    broken('a@example.com', REVOKED, 'ws_1')
+    broken('a@example.com', REVOKED, 'ws_2')
+    enable('dry_run')
+    const r = await built.guard.tick()
+    expect(r.errorCount).toBe(1)
+    expect(r.checked).toBe(2)
+    expect(r.candidates).toHaveLength(1)
+  })
+
+  it('自动模式无需任何前置开关；非法原因与间隔被拒绝', () => {
+    expect(() => enable('auto')).not.toThrow()
+    expect(() => built.guard.saveSettings({ reasons: ['account_banned'] })).toThrow(GuardSettingsError)
     expect(() => built.guard.saveSettings({ reasons: ['account_banned'] })).toThrow('不允许自动重新导入')
     expect(() => built.guard.saveSettings({ intervalMinutes: 1 })).toThrow('intervalMinutes')
   })
 
   it('自动模式：触发重新导入，冷却期内不重复，第 3 次后放弃', async () => {
-    await pin(true)
     addLocal('a@example.com')
-    cpr.accountRows = [row('a@example.com', 'error', 'credential_invalid')]
+    broken('a@example.com')
     enable('auto')
 
     let r = await built.guard.tick()
     expect(decisions(r)).toEqual({ 'a@example.com': 'triggered' })
     await built.runner.whenIdle()
-    expect(cpr.imports).toHaveLength(1)
+    expect(authCalls).toHaveLength(1)
+    expect(built.repo.getView(1)).toMatchObject({ status: 'imported' })
 
     r = await built.guard.tick()
     expect(decisions(r)['a@example.com']).toBe('cooldown')
-    expect(cpr.imports).toHaveLength(1)
+    expect(authCalls).toHaveLength(1)
 
     for (const minutes of [31, 121]) {
       clock = new Date(clock.getTime() + minutes * 60_000)
@@ -116,65 +130,66 @@ describe('守护与固定工作空间', () => {
       expect(decisions(r)['a@example.com']).toBe('triggered')
       await built.runner.whenIdle()
     }
-    expect(cpr.imports).toHaveLength(3)
+    expect(authCalls).toHaveLength(3)
     clock = new Date(clock.getTime() + 361 * 60_000)
     r = await built.guard.tick()
     expect(decisions(r)['a@example.com']).toBe('gave_up')
-    expect(cpr.imports).toHaveLength(3)
+    expect(authCalls).toHaveLength(3)
+  })
+
+  it('重新导入同一工作空间的 error 账号：更新凭据后恢复 active，下一轮检查不再报错', async () => {
+    addLocal('a@example.com')
+    const acc = broken('a@example.com', REVOKED, 'ws_p_a') // 与授权桩返回的个人空间一致
+    enable('auto')
+    await built.guard.tick()
+    await built.runner.whenIdle()
+    expect(acc).toMatchObject({ status: 'active', error_message: '' })
+    expect(fake.accounts).toHaveLength(1)
+    const r = await built.guard.tick()
+    expect(r.errorCount).toBe(0)
+    expect(built.repo.getGuardState(1)).toBeNull() // 已恢复，守护状态被清除
   })
 
   it('账号恢复正常后清除守护状态，下次从头计数', async () => {
-    await pin(true)
     addLocal('a@example.com')
-    cpr.accountRows = [row('a@example.com', 'error', 'credential_invalid')]
+    const acc = broken('a@example.com')
     enable('auto')
     await built.guard.tick()
     await built.runner.whenIdle()
     expect(built.repo.getGuardState(1)?.attempts).toBe(1)
-    cpr.accountRows = [row('a@example.com')]
+    acc.status = 'active'
     await built.guard.tick()
     expect(built.repo.getGuardState(1)).toBeNull()
   })
 
-  it('每轮上限：超出的账号标记为 limit', async () => {
-    await pin(true)
+  it('每轮上限：超出的邮箱标记为 limit', async () => {
     addLocal('a@example.com', 'b@example.com', 'c@example.com')
-    cpr.accountRows = ['a', 'b', 'c'].map((n) => row(`${n}@example.com`, 'error', 'credential_expired'))
+    for (const n of ['a', 'b', 'c']) broken(`${n}@example.com`)
     enable('auto', { perRoundLimit: 2 })
     const r = await built.guard.tick()
     expect(Object.values(decisions(r)).sort()).toEqual(['limit', 'triggered', 'triggered'])
     await built.runner.whenIdle()
   })
 
-  it('有重复账号提醒的本地账号被守护暂停', async () => {
+  it('重新导入失败（登录代理不可用）：记录 reimport_failed', async () => {
     addLocal('a@example.com')
-    built.repo.setWarning(1, 'cpr 中该邮箱有 2 个账号（上游工作空间不同），请检查是否重复')
-    cpr.accountRows = [row('a@example.com', 'error', 'credential_invalid')]
-    enable('dry_run')
-    expect(decisions(await built.guard.tick())).toEqual({ 'a@example.com': 'paused_duplicate' })
+    broken('a@example.com')
+    fake.proxies = fake.proxies.filter((p) => !p.name.startsWith('ws_'))
+    enable('auto')
+    await built.guard.tick()
+    await built.runner.whenIdle()
+    expect(built.repo.getView(1)).toMatchObject({ status: 'auth_failed' })
+    expect(built.repo.listGuardEvents().map((e) => e.kind)).toContain('reimport_failed')
   })
 
-  it('导入后记录上游工作空间；开启固定后重新导入把它传给授权站', async () => {
+  it('任务运行中：本轮跳过并记录 busy', async () => {
     addLocal('a@example.com', 'b@example.com')
-    cpr.accountRows = [row('a@example.com', 'normal', null, 'ws-A'), row('b@example.com', 'normal', null, 'ws-B')]
-    built.runner.start({})
+    broken('a@example.com')
+    enable('auto')
+    built.runner.start({ ids: [2] }) // 占用运行器
+    const r = await built.guard.tick()
+    expect(r.skippedReason).toContain('已有任务在运行')
+    expect(decisions(r)['a@example.com']).toBe('limit')
     await built.runner.whenIdle()
-    expect(built.repo.getSecrets(1)?.upstreamAccountId).toBe('ws-A')
-    expect(authCalls[0].opts.workspaceId).toBeUndefined() // 首次导入没有固定
-
-    await pin(true)
-    authCalls = []
-    built.runner.start({ ids: [1, 2] })
-    await built.runner.whenIdle()
-    // 两个账号目标空间不同，必须分两次提交
-    expect(authCalls.map((c) => [c.emails, c.opts.workspaceId])).toEqual([[['a@example.com'], 'ws-A'], [['b@example.com'], 'ws-B']])
-  })
-
-  it('导入后发现 cpr 中同邮箱有多个账号：写入提醒', async () => {
-    addLocal('a@example.com')
-    cpr.accountRows = [row('a@example.com', 'normal', null, 'ws-1'), { ...row('a@example.com', 'normal', null, 'ws-2'), id: 'acct_other' }]
-    built.runner.start({})
-    await built.runner.whenIdle()
-    expect(built.repo.getView(1)?.warning).toContain('2 个账号')
   })
 })

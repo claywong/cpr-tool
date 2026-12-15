@@ -1,316 +1,368 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { PlaywrightAuthSiteClient } from '../src/clients/auth-site-client'
-import { CprClient } from '../src/clients/cpr-client'
+import { PlaywrightAuthSiteClient, type AuthSiteClient } from '../src/clients/auth-site-client'
+import { Sub2apiClient } from '../src/clients/sub2api-client'
 import { FieldCrypto } from '../src/db/crypto'
 import { Repository } from '../src/db/repository'
 import { ImportSettingsService } from '../src/services/import-settings'
 import { JobAlreadyRunningError, JobRunner, NothingToRunError, type JobEvent } from '../src/services/job-runner'
-import { startFakeAuthSite, type FakeSite } from './fake-auth-site'
-import { startFakeCpr, type FakeCpr } from './fake-cpr'
+import { startFakeAuthSite, stubAuthSite, type FakeSite } from './fake-auth-site'
+import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
 
-describe('JobRunner 端到端（授权站桩 + cpr 桩 + 真实 Chromium）', () => {
-  let site: FakeSite
-  let cpr: FakeCpr
+/**
+ * JobRunner：授权（ws_ 代理池）→ 导入 sub2api（新建 / 更新 / 代理复用 / 清理 free）。
+ * 端到端用例走真实 Chromium + 转换站桩；其余用授权桩以提速。
+ * @author wangzhong
+ */
+describe('JobRunner', () => {
+  let fake: FakeSub2api
   let repo: Repository
-  let runner: JobRunner
+  let client: Sub2apiClient
   let settings: ImportSettingsService
   let events: JobEvent[]
+  let authCalls: { emails: string[]; proxyPool: string[] }[]
+
+  const makeRunner = (auth: AuthSiteClient, batchSize = 2) =>
+    new JobRunner(repo, client, auth, { batchSize, batchTimeoutMs: 30_000 }, settings)
+  let runner: JobRunner
 
   beforeEach(async () => {
-    site = await startFakeAuthSite()
-    cpr = await startFakeCpr('KEY')
+    fake = await startFakeSub2api('KEY')
     repo = new Repository(':memory:', new FieldCrypto(Buffer.alloc(32, 9)))
-    const cprClient = new CprClient(cpr.url, 'KEY', { retries: 0, backoffMs: 1 })
-    settings = new ImportSettingsService(repo, cprClient)
-    runner = new JobRunner(
-      repo,
-      cprClient,
-      new PlaywrightAuthSiteClient(site.url, true),
-      { batchSize: 2, batchTimeoutMs: 30_000 },
-      settings,
-    )
+    client = new Sub2apiClient(fake.url, 'KEY', { retries: 0, backoffMs: 1 })
+    settings = new ImportSettingsService(repo, client)
+    authCalls = []
+    runner = makeRunner(stubAuthSite(authCalls))
     events = []
     runner.on('event', (e: JobEvent) => events.push(e))
   })
   afterEach(async () => {
-    await site.close()
-    await cpr.close()
+    await fake.close()
     repo.close()
   })
 
   const add = (...emails: string[]) =>
     repo.addMany(emails.map((email) => ({ email, password: `pw-${email}`, mfaSecret: 'MFASECRET' })))
-
   const statusOf = (email: string) => repo.list({ search: email }).items[0]
-
-  it('成功账号导入 cpr 并清除 RT，失败账号保留原因；分批执行', async () => {
-    add('alice@example.com', 'fail-bob@example.com', 'carol@example.com')
-    const jobId = runner.start({})
+  const run = async (opts = {}) => {
+    const id = runner.start(opts)
     await runner.whenIdle()
+    return id
+  }
+  const proxyOf = (email: string) => fake.accounts.filter((a) => a.name === email).map((a) => a.proxy_id)
 
-    expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported', hasRt: false, cprAccountId: 'acct_1' })
-    expect(statusOf('carol@example.com')).toMatchObject({ status: 'imported', hasRt: false })
-    const bob = statusOf('fail-bob@example.com')
-    expect(bob).toMatchObject({ status: 'auth_failed', error: '密码错误', attempts: 1 })
-    expect(cpr.imports).toHaveLength(2)
-
-    const job = repo.getJob(jobId)!
-    expect(job.status).toBe('finished')
-    expect(job.items.map((i) => i.status).sort()).toEqual(['auth_failed', 'imported', 'imported'])
-    expect(events.at(-1)).toMatchObject({ type: 'done', status: 'finished' })
-    // 事件和日志中不得出现 RT、密码
-    expect(JSON.stringify(events)).not.toMatch(/rt_fake|pw-/)
-  })
-
-  it('cpr 明确拒绝时置 import_failed 并保留 RT；再次运行只重试导入', async () => {
-    add('alice@example.com')
-    cpr.nextImport = 'reject'
-    runner.start({})
-    await runner.whenIdle()
-    expect(statusOf('alice@example.com')).toMatchObject({ status: 'import_failed', hasRt: true })
-
-    site.submitted.length = 0
-    runner.start({})
-    await runner.whenIdle()
-    expect(site.submitted).toEqual([]) // 没有再次授权
-    expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported', hasRt: false })
-  })
-
-  it('导入结果未知时先核对目录：已存在则置 imported', async () => {
-    add('alice@example.com')
-    cpr.nextImport = 'unknown'
-    cpr.registerOnUnknown = true
-    runner.start({})
-    await runner.whenIdle()
-    expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported', cprAccountId: 'acct_1' })
-    expect(cpr.imports).toHaveLength(1)
-  })
-
-  it('导入结果未知且目录中没有时置 import_unknown，重试后成功', async () => {
-    add('alice@example.com')
-    cpr.nextImport = 'unknown'
-    runner.start({})
-    await runner.whenIdle()
-    expect(statusOf('alice@example.com')).toMatchObject({ status: 'import_unknown', hasRt: true })
-    runner.start({})
-    await runner.whenIdle()
-    expect(statusOf('alice@example.com').status).toBe('imported')
-  })
-
-  it('默认配置不传 settings 与 outboundProxyId', async () => {
-    add('alice@example.com')
-    runner.start({})
-    await runner.whenIdle()
-    expect(cpr.importBodies[0]).not.toHaveProperty('settings')
-    expect(cpr.importBodies[0]).not.toHaveProperty('outboundProxyId')
-  })
-
-  it('配置分组与最少使用代理：请求带上 settings 和绑定账号数最少的启用代理', async () => {
-    const logs: string[] = []
-    runner.on('event', (e: JobEvent) => e.type === 'log' && logs.push(e.message))
-    await settings.save({ groupIds: ['grp_ok'], weight: 5, proxyMode: 'least_used' })
-    add('alice@example.com', 'carol@example.com')
-    runner.start({})
-    await runner.whenIdle()
-    expect(logs.join('\n')).toContain('b（10.0.0.2:8002，最少使用')
-    expect(cpr.importBodies[0]).toMatchObject({
-      settings: { enabled: true, concurrencyLimit: null, weight: 5, groupIds: ['grp_ok'] },
-      outboundProxyId: 'proxy_b', // b 绑定 1 个，少于 a 的 3 个；c 已停用
+  describe('端到端（真实 Chromium + 转换站桩）', () => {
+    let site: FakeSite
+    beforeEach(async () => {
+      site = await startFakeAuthSite()
+      runner = makeRunner(new PlaywrightAuthSiteClient(site.url, true))
+      runner.on('event', (e: JobEvent) => events.push(e))
     })
-    // 第二个账号时 b 已有 2 个，仍少于 a 的 3 个
-    expect(cpr.importBodies[1]).toMatchObject({ outboundProxyId: 'proxy_b' })
+    afterEach(async () => {
+      await site.close()
+    })
+
+    it('分批授权：登录代理池取自启用的 ws_ 代理；成功账号按工作空间导入，失败账号保留原因；不泄露密码与代理密码', async () => {
+      add('alice@example.com', 'fail-bob@example.com', 'multi-carol@example.com')
+      const jobId = await run()
+
+      // 登录代理池：只含启用的 ws_ 代理，每批都拉取
+      expect(site.pools).toHaveLength(2)
+      for (const pool of site.pools) {
+        expect(pool.split('\n')).toEqual(['socks5://wsuser1:wspass1@192.0.2.1:1080', 'socks5://wsuser2:wspass2@192.0.2.2:1081'])
+      }
+      expect(site.modes).toEqual(['pool', 'pool'])
+
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported', hasRt: false })
+      expect(statusOf('alice@example.com').sub2apiAccountIds?.split(',')).toHaveLength(1)
+      expect(statusOf('multi-carol@example.com').sub2apiAccountIds?.split(',')).toHaveLength(2) // 个人 + Business
+      expect(statusOf('fail-bob@example.com')).toMatchObject({ status: 'auth_failed', error: '密码错误', attempts: 1 })
+      expect(fake.accounts.map((a) => a.credentials.chatgpt_account_id).sort()).toEqual(['ws_b_multi-carol', 'ws_p_alice', 'ws_p_multi-carol'])
+
+      const job = repo.getJob(jobId)!
+      expect(job.status).toBe('finished')
+      expect(job.items.map((i) => i.status).sort()).toEqual(['auth_failed', 'imported', 'imported'])
+      expect(events.at(-1)).toMatchObject({ type: 'done', status: 'finished' })
+      expect(events.some((e) => e.type === 'log' && e.message.startsWith('alice@example.com：'))).toBe(true)
+      // 事件、日志、数据库字段里都不得出现密码、令牌、代理密码
+      const dump = JSON.stringify([events, repo.getJob(jobId), repo.list({}).items])
+      expect(dump).not.toMatch(/rt_fake|pw-|wspass|wsuser|MFASECRET/)
+    })
   })
 
-  it('轮换模式在所选代理间按顺序循环，并跨运行保持游标', async () => {
-    await settings.save({ proxyMode: 'rotate', proxyIds: ['proxy_a', 'proxy_b'] })
-    add('alice@example.com', 'carol@example.com')
-    runner.start({})
-    await runner.whenIdle()
-    add('dave@example.com')
-    runner.start({})
-    await runner.whenIdle()
-    expect(cpr.importBodies.map((b) => b.outboundProxyId)).toEqual(['proxy_a', 'proxy_b', 'proxy_a'])
+  describe('导入失败与重试', () => {
+    it('sub2api 明确拒绝时置 import_failed 并保留暂存结果；再次运行只重试导入，不重复授权', async () => {
+      add('alice@example.com')
+      fake.nextImport = 'reject'
+      await run()
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'import_failed', hasRt: true })
+      expect(statusOf('alice@example.com').error).toContain('请求参数不合法')
+
+      authCalls.length = 0
+      await run()
+      expect(authCalls).toEqual([]) // 没有再次授权
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported', hasRt: false })
+      expect(fake.accounts).toHaveLength(1)
+    })
+
+    it('部分账号被拒绝（account_failed > 0）：import_failed 并带原因', async () => {
+      add('alice@example.com')
+      fake.nextImport = 'partial'
+      await run()
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'import_failed' })
+      expect(statusOf('alice@example.com').error).toContain('凭据格式不合法')
+    })
+
+    it('结果未知（连接断开）：账号已建则置 imported，不重复导入', async () => {
+      add('alice@example.com')
+      fake.nextImport = 'unknown'
+      fake.registerOnUnknown = true
+      await run()
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported' })
+      expect(fake.accounts).toHaveLength(1)
+      expect(fake.importBodies).toHaveLength(1)
+    })
+
+    it('结果未知且 sub2api 里没有新账号：置 import_unknown，重试后成功', async () => {
+      add('alice@example.com')
+      fake.nextImport = 'unknown'
+      await run()
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'import_unknown', hasRt: true })
+      await run()
+      expect(statusOf('alice@example.com').status).toBe('imported')
+      expect(fake.accounts).toHaveLength(1)
+    })
   })
 
-  it('固定代理模式；没有可用代理时导入失败并给出原因', async () => {
-    await settings.save({ proxyMode: 'fixed', proxyIds: ['proxy_a'] })
-    add('alice@example.com')
-    runner.start({})
-    await runner.whenIdle()
-    expect(cpr.importBodies[0]).toMatchObject({ outboundProxyId: 'proxy_a' })
-
-    cpr.proxies.forEach((p) => (p.enabled = false))
-    await settings.save({ proxyMode: 'least_used' })
-    add('carol@example.com')
-    runner.start({})
-    await runner.whenIdle()
-    expect(statusOf('carol@example.com')).toMatchObject({ status: 'import_failed' })
-    expect(statusOf('carol@example.com').error).toContain('没有可用的启用代理')
-  })
-
-  describe('复用已有出口代理', () => {
-    const seed = (proxyId: string | null, plan = 'Free') =>
-      cpr.directory.push({ id: 'acct_old', email: 'alice@example.com', accountId: 'ws_old', planTypeDisplay: plan, status: 'normal', outboundProxyId: proxyId })
-
-    it('cpr 已有账号绑定了启用的代理：复用，且不推进轮换游标', async () => {
-      await settings.save({ proxyMode: 'rotate', proxyIds: ['proxy_a', 'proxy_b'] })
-      seed('proxy_b')
+  describe('登录代理池', () => {
+    it('sub2api 里没有启用的 ws_ 代理：整批授权失败，不退回默认出口，也不调用转换站', async () => {
+      fake.proxies = fake.proxies.filter((p) => !p.name.startsWith('ws_'))
       add('alice@example.com', 'carol@example.com')
-      runner.start({})
-      await runner.whenIdle()
-      expect(cpr.importBodies.map((b) => b.outboundProxyId)).toEqual(['proxy_b', 'proxy_a']) // carol 仍从游标 0 开始
+      await run()
+      expect(authCalls).toEqual([])
+      for (const email of ['alice@example.com', 'carol@example.com']) {
+        expect(statusOf(email)).toMatchObject({ status: 'auth_failed' })
+        expect(statusOf(email).error).toContain('ws_')
+      }
+    })
+
+    it('ws_ 代理全部停用时同样整批失败', async () => {
+      fake.proxies.filter((p) => p.name.startsWith('ws_')).forEach((p) => (p.status = 'inactive'))
+      add('alice@example.com')
+      await run()
+      expect(statusOf('alice@example.com').status).toBe('auth_failed')
+    })
+
+    it('每批传给转换站的代理池只含启用的 ws_ 代理', async () => {
+      add('alice@example.com')
+      await run()
+      expect(authCalls[0].proxyPool).toEqual(['socks5://wsuser1:wspass1@192.0.2.1:1080', 'socks5://wsuser2:wspass2@192.0.2.2:1081'])
+      expect(events.some((e) => e.type === 'log' && e.message.includes('ws_us1、ws_us2'))).toBe(true)
+      expect(JSON.stringify(events)).not.toMatch(/wspass|wsuser/)
+    })
+  })
+
+  describe('导入配置', () => {
+    it('默认配置：不加分组、不绑定代理、不调用批量设置代理', async () => {
+      add('alice@example.com')
+      await run()
+      expect(fake.importBodies[0]).toMatchObject({ group_ids: [] })
+      expect(proxyOf('alice@example.com')).toEqual([null])
+      expect(fake.bulkUpdates).toEqual([])
+    })
+
+    it('分组、并发、优先级与最少使用代理：请求带上它们，账号绑定绑定数最少的启用代理', async () => {
+      const logs: string[] = []
+      runner.on('event', (e: JobEvent) => e.type === 'log' && logs.push(e.message))
+      await settings.save({ groupIds: ['2'], concurrencyLimit: 9, priority: 7, proxyMode: 'least_used' })
+      add('alice@example.com', 'carol@example.com')
+      await run()
+      expect(logs.join('\n')).toContain('b（10.0.0.2:8002，最少使用')
+      expect(fake.importBodies[0]).toMatchObject({ group_ids: [2] })
+      const sent = (fake.importBodies[0].data as { accounts: { concurrency: number; priority: number }[] }).accounts[0]
+      expect(sent).toMatchObject({ concurrency: 9, priority: 7 })
+      // b 绑定 1 个，少于 a 的 3 个；c 已停用。第二个账号时 b 已有 2 个，仍少于 3 个
+      expect(proxyOf('alice@example.com')).toEqual([2])
+      expect(proxyOf('carol@example.com')).toEqual([2])
+    })
+
+    it('并发和优先级为 null 时沿用转换站导出的值', async () => {
+      add('alice@example.com')
+      await run()
+      const sent = (fake.importBodies[0].data as { accounts: { concurrency: number; priority: number }[] }).accounts[0]
+      expect(sent).toMatchObject({ concurrency: 50, priority: 1 })
+    })
+
+    it('轮换模式在所选代理间按顺序循环，并跨运行保持游标', async () => {
+      await settings.save({ proxyMode: 'rotate', proxyIds: ['1', '2'] })
+      add('alice@example.com', 'carol@example.com')
+      await run()
+      add('dave@example.com')
+      await run()
+      expect(fake.accounts.map((a) => a.proxy_id)).toEqual([1, 2, 1])
+    })
+
+    it('固定代理模式；没有可用代理时导入失败并给出原因', async () => {
+      await settings.save({ proxyMode: 'fixed', proxyIds: ['1'] })
+      add('alice@example.com')
+      await run()
+      expect(proxyOf('alice@example.com')).toEqual([1])
+
+      await settings.save({ proxyMode: 'rotate', proxyIds: ['3'] }) // 3 已停用
+      add('carol@example.com')
+      await run()
+      expect(statusOf('carol@example.com')).toMatchObject({ status: 'import_failed' })
+      expect(statusOf('carol@example.com').error).toContain('没有可用的启用代理')
+      expect(fake.accounts.filter((a) => a.name === 'carol@example.com')).toHaveLength(0)
+    })
+  })
+
+  describe('复用已有代理与更新已有账号', () => {
+    it('同邮箱已有账号绑定了启用的代理：新工作空间的账号复用它，且不推进轮换游标', async () => {
+      await settings.save({ proxyMode: 'rotate', proxyIds: ['1', '2'] })
+      fake.seed('alice@example.com', { workspace: 'ws_old', proxyId: 2, status: 'error', errorMessage: 'Token revoked' })
+      add('alice@example.com', 'carol@example.com')
+      await run()
+      expect(proxyOf('alice@example.com')).toEqual([2, 2]) // 旧账号保持，新建的复用
+      expect(proxyOf('carol@example.com')).toEqual([1]) // carol 仍从游标 0 开始
     })
 
     it('代理策略为「不指定」时也复用', async () => {
-      seed('proxy_a')
+      fake.seed('alice@example.com', { workspace: 'ws_old', proxyId: 1, status: 'error', errorMessage: 'Token revoked' })
       add('alice@example.com')
-      runner.start({})
-      await runner.whenIdle()
-      expect(cpr.importBodies[0]).toMatchObject({ outboundProxyId: 'proxy_a' })
+      await run()
+      expect(proxyOf('alice@example.com')).toEqual([1, 1])
     })
 
     it('已有代理已停用：改按策略选择', async () => {
-      await settings.save({ proxyMode: 'fixed', proxyIds: ['proxy_a'] })
-      seed('proxy_c') // proxy_c 已停用
+      await settings.save({ proxyMode: 'fixed', proxyIds: ['1'] })
+      fake.seed('alice@example.com', { workspace: 'ws_old', proxyId: 3, status: 'error', errorMessage: 'Token revoked' })
       add('alice@example.com')
-      runner.start({})
-      await runner.whenIdle()
-      expect(cpr.importBodies[0]).toMatchObject({ outboundProxyId: 'proxy_a' })
+      await run()
+      expect(proxyOf('alice@example.com')).toEqual([3, 1])
     })
 
-    it('没有已有账号，或开关关闭：按策略选择', async () => {
-      await settings.save({ proxyMode: 'fixed', proxyIds: ['proxy_a'], reuseProxy: false })
-      seed('proxy_b')
+    it('复用开关关闭：按策略选择', async () => {
+      await settings.save({ proxyMode: 'fixed', proxyIds: ['1'], reuseProxy: false })
+      fake.seed('alice@example.com', { workspace: 'ws_old', proxyId: 2, status: 'error', errorMessage: 'Token revoked' })
       add('alice@example.com')
-      runner.start({})
-      await runner.whenIdle()
-      expect(cpr.importBodies[0]).toMatchObject({ outboundProxyId: 'proxy_a' })
+      await run()
+      expect(proxyOf('alice@example.com')).toEqual([2, 1])
     })
 
-    it('同邮箱有多条：优先取非 free 账号的代理', async () => {
-      seed('proxy_a', 'Free')
-      cpr.directory.push({ id: 'acct_team', email: 'alice@example.com', accountId: 'ws_team', planTypeDisplay: 'Team', status: 'normal', outboundProxyId: 'proxy_b' })
+    it('同邮箱多个旧账号：取已绑定代理的那个', async () => {
+      fake.seed('alice@example.com', { workspace: 'ws_x', status: 'error', errorMessage: 'Token revoked' })
+      fake.seed('alice@example.com', { workspace: 'ws_y', proxyId: 2, status: 'error', errorMessage: 'Token revoked' })
       add('alice@example.com')
-      runner.start({})
-      await runner.whenIdle()
-      expect(cpr.importBodies[0]).toMatchObject({ outboundProxyId: 'proxy_b' })
+      await run()
+      expect(proxyOf('alice@example.com')).toEqual([null, 2, 2])
+    })
+
+    it('同邮箱同工作空间已有账号：更新凭据并恢复 active，保留原代理与分组，不新建', async () => {
+      const old = fake.seed('alice@example.com', { workspace: 'ws_p_alice', proxyId: 2, groupIds: [7], status: 'error', errorMessage: 'Token revoked (401)' })
+      await settings.save({ proxyMode: 'fixed', proxyIds: ['1'], groupIds: ['2'] })
+      add('alice@example.com')
+      await run()
+      expect(fake.accounts).toHaveLength(1)
+      expect(fake.importBodies).toEqual([]) // 没有调用导入接口
+      expect(fake.updates).toHaveLength(1)
+      expect(old).toMatchObject({ status: 'active', error_message: '', proxy_id: 2, group_ids: [7] })
+      expect(old.credentials.refresh_token).toBe('rt_fake_alice_0123456789')
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported', sub2apiAccountIds: String(old.id) })
+    })
+
+    it('多个工作空间：已有的更新、缺少的新建', async () => {
+      const biz = fake.seed('multi-carol@example.com', { workspace: 'ws_b_multi-carol', plan: 'team', proxyId: 2, status: 'error', errorMessage: 'Token revoked' })
+      add('multi-carol@example.com')
+      await run()
+      expect(fake.accounts).toHaveLength(2)
+      expect(fake.updates.map((u) => u.id)).toEqual([biz.id])
+      expect(biz.status).toBe('active')
+      const created = fake.accounts.find((a) => a.id !== biz.id)!
+      expect(created.credentials.chatgpt_account_id).toBe('ws_p_multi-carol')
+      expect(created.proxy_id).toBe(2) // 新建的复用旧账号的代理
+      expect(statusOf('multi-carol@example.com').sub2apiAccountIds?.split(',').sort()).toEqual([String(biz.id), String(created.id)].sort())
     })
   })
 
-  describe('固定工作空间', () => {
-    const calls: (string | undefined)[] = []
-    let pinRunner: JobRunner
-    beforeEach(async () => {
-      calls.length = 0
-      const cprClient = new CprClient(cpr.url, 'KEY', { retries: 0, backoffMs: 1 })
-      pinRunner = new JobRunner(
-        repo,
-        cprClient,
-        {
-          authorizeBatch: async (accounts, opts) => {
-            calls.push(opts.workspaceId)
-            return accounts.map((a) => ({ email: a.email, status: 'success' as const, refreshToken: `rt_fake_${a.email.split('@')[0]}_0123456789` }))
-          },
-        },
-        { batchSize: 2, batchTimeoutMs: 30_000 },
-        settings,
-      )
-      await settings.save({ pinWorkspace: true })
+  describe('sub2api 中状态正常的账号', () => {
+    it('同邮箱账号全部 active：不授权、不覆盖，只记录本地', async () => {
+      const a = fake.seed('alice@example.com', { workspace: 'ws_p_alice', proxyId: 2, groupIds: [7] })
+      const before = JSON.stringify(a.credentials)
+      add('alice@example.com', 'carol@example.com')
+      const jobId = await run()
+      expect(authCalls.flatMap((c) => c.emails)).toEqual(['carol@example.com']) // alice 没有授权
+      expect(fake.updates).toEqual([])
+      expect(JSON.stringify(a.credentials)).toBe(before)
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported', sub2apiAccountIds: String(a.id), hasRt: false })
+      const item = repo.getJob(jobId)!.items.find((i) => i.email === 'alice@example.com')
+      expect(item?.message).toContain('状态正常')
     })
-    const seed = (plan: string) => {
+
+    it('同邮箱有任一账号 error：照常授权并更新', async () => {
+      fake.seed('alice@example.com', { workspace: 'ws_x' })
+      fake.seed('alice@example.com', { workspace: 'ws_p_alice', status: 'error', errorMessage: 'Token revoked' })
       add('alice@example.com')
-      const id = repo.list({ search: 'alice' }).items[0].id
-      repo.setUpstream(id, 'ws_old')
-      cpr.directory.push({ id: 'acct_old', email: 'alice@example.com', accountId: 'ws_old', planTypeDisplay: plan, status: 'normal' })
-    }
-
-    it('记录的空间在 cpr 中是 Team：继续固定', async () => {
-      seed('Team')
-      pinRunner.start({})
-      await pinRunner.whenIdle()
-      expect(calls).toEqual(['ws_old'])
+      await run()
+      expect(authCalls.flatMap((c) => c.emails)).toEqual(['alice@example.com'])
+      expect(fake.updates).toHaveLength(1)
     })
 
-    it('记录的空间在 cpr 中是 free：本次不固定，让授权站重新选空间', async () => {
-      seed('Free')
-      pinRunner.start({})
-      await pinRunner.whenIdle()
-      expect(calls).toEqual([undefined])
-    })
-
-    it('新导入的 free 账号不记录上游空间', async () => {
+    it('无法查询 sub2api：不授权，记为 import_failed', async () => {
       add('alice@example.com')
-      cpr.nextPlan = 'Free'
-      cpr.nextUpstream = 'ws_free'
-      pinRunner.start({})
-      await pinRunner.whenIdle()
-      expect(statusOf('alice@example.com').upstreamAccountId).toBeNull()
+      const broken = new JobRunner(repo, new Sub2apiClient('http://127.0.0.1:1', 'KEY', { retries: 0, timeoutMs: 500 }), stubAuthSite(authCalls), { batchSize: 2, batchTimeoutMs: 30_000 }, settings)
+      broken.start({})
+      await broken.whenIdle()
+      expect(authCalls).toEqual([])
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'import_failed' })
+      expect(statusOf('alice@example.com').error).toContain('未授权')
     })
   })
 
-  describe('清理 free 账号', () => {
-    const seedFree = (email: string) =>
-      cpr.directory.push({ id: 'acct_old', email, accountId: 'ws_free', planTypeDisplay: 'Free', status: 'normal' })
-
-    it('开关默认关闭：不删除，只提示同邮箱重复', async () => {
-      seedFree('alice@example.com')
-      add('alice@example.com')
-      runner.start({})
-      await runner.whenIdle()
-      expect(cpr.deleted).toEqual([])
-      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported' })
-      expect(statusOf('alice@example.com').warning).toContain('2 个账号')
+  describe('清理 free', () => {
+    it('开关默认关闭：free 空间的账号照常导入', async () => {
+      add('free-alice@example.com')
+      await run()
+      expect(statusOf('free-alice@example.com')).toMatchObject({ status: 'imported' })
+      expect(fake.accounts).toHaveLength(1)
     })
 
-    it('新账号是 Team：删除同邮箱的 free 账号，不再有重复提示', async () => {
+    it('开启后授权结果只有 free：不导入，本地记为 free_only 并清除暂存结果', async () => {
       await settings.save({ cleanupFree: true })
-      seedFree('alice@example.com')
-      seedFree('other@example.com') // 其他邮箱的 free 账号不受影响
-      add('alice@example.com')
-      runner.start({})
-      await runner.whenIdle()
-      expect(cpr.deleted).toEqual(['acct_old'])
-      expect(cpr.directory.map((d) => d.email).sort()).toEqual(['alice@example.com', 'other@example.com'])
-      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported', warning: null, upstreamAccountId: 'ws_team' })
-    })
-
-    it('新账号是 free：从 cpr 删除它，本地记为 free_only 且不记录上游空间', async () => {
-      await settings.save({ cleanupFree: true })
-      cpr.nextPlan = 'Free'
-      cpr.nextUpstream = 'ws_free'
-      add('alice@example.com')
-      runner.start({})
-      await runner.whenIdle()
-      expect(cpr.directory).toEqual([])
-      expect(statusOf('alice@example.com')).toMatchObject({
-        status: 'free_only', hasRt: false, cprAccountId: null, upstreamAccountId: null,
-      })
-      expect(repo.getJob(1)!.items[0].status).toBe('free_only')
+      add('free-alice@example.com')
+      const jobId = await run()
+      expect(fake.importBodies).toEqual([])
+      expect(fake.accounts).toEqual([])
+      expect(statusOf('free-alice@example.com')).toMatchObject({ status: 'free_only', hasRt: false, sub2apiAccountIds: null })
+      expect(repo.getJob(jobId)!.items[0].status).toBe('free_only')
       expect(events.some((e) => e.type === 'item' && e.status === 'free_only')).toBe(true)
     })
 
-    it('删除失败：保持 imported，保留重复提示', async () => {
+    it('开启后同时有 free 与付费空间：只导入付费空间', async () => {
       await settings.save({ cleanupFree: true })
-      cpr.failDelete = true
-      seedFree('alice@example.com')
-      add('alice@example.com')
-      runner.start({})
-      await runner.whenIdle()
-      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported' })
-      expect(statusOf('alice@example.com').warning).toContain('2 个账号')
+      // multi 的个人空间是 plus、Business 是 team，都不是 free；这里把 plus 改成 free 来构造混合结果
+      const auth = stubAuthSite()
+      const mixed: AuthSiteClient = {
+        authorizeBatch: async (accounts, opts) => {
+          const rs = await auth.authorizeBatch(accounts, opts)
+          return rs.map((r) => ({ ...r, accounts: r.accounts?.map((a, i) => (i === 0 ? { ...a, credentials: { ...a.credentials, plan_type: 'free' } } : a)) }))
+        },
+      }
+      runner = makeRunner(mixed)
+      add('multi-carol@example.com')
+      await run()
+      expect(fake.accounts.map((a) => a.credentials.plan_type)).toEqual(['team'])
+      expect(statusOf('multi-carol@example.com')).toMatchObject({ status: 'imported' })
     })
+  })
 
-    it('无法确定新账号是哪一条时不删除', async () => {
-      await settings.save({ cleanupFree: true })
-      seedFree('alice@example.com')
-      cpr.nextPlan = 'Free'
-      cpr.nextImport = 'unknown'
-      cpr.registerOnUnknown = true
-      add('alice@example.com')
-      runner.start({}) // unknown 后按邮箱找到的是 acct_old，目录里同邮箱有 2 条，无法判断哪条是新账号
-      await runner.whenIdle()
-      expect(cpr.deleted).toEqual([])
-    })
+  it('已暂存授权结果损坏时置 import_failed 并提示重新授权', async () => {
+    add('alice@example.com')
+    const id = repo.list({}).items[0].id
+    repo.saveRt(id, '{not-json')
+    repo.setStatus(id, 'authorized')
+    await run()
+    expect(statusOf('alice@example.com')).toMatchObject({ status: 'import_failed' })
+    expect(statusOf('alice@example.com').error).toContain('重新授权')
   })
 
   it('同一时刻只允许一个任务；没有可运行账号时报错', async () => {

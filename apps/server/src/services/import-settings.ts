@@ -1,38 +1,35 @@
-import type { CprClient, ImportExtras } from '../clients/cpr-client'
+import type { ImportExtras, Sub2apiClient } from '../clients/sub2api-client'
 import type { Repository } from '../db/repository'
 
 /**
- * 导入配置：决定导入 cpr 时使用的分组、账号设置和出口代理。
- * - groupIds 为空：不传 settings，新账号未分组，使用 cpr 默认值。
+ * 导入配置：决定导入 sub2api 时使用的分组、并发、优先级和账号代理。
+ * - groupIds 为空：账号不加入任何分组。
+ * - concurrencyLimit / priority 为 null：沿用转换站导出的值。
  * - proxyMode：none 不指定；fixed 固定一个；rotate 在所选代理间按顺序轮换（未选则用全部启用代理）；
  *   least_used 每次选「启用且绑定账号数最少」的代理。
+ * - reuseProxy：同邮箱在 sub2api 里已有账号并绑定了启用的代理时，新账号沿用该代理，不再按策略选。
  * @author wangzhong
  */
 export type ProxyMode = 'none' | 'fixed' | 'rotate' | 'least_used'
 
 export interface ImportSettings {
   groupIds: string[]
-  enabled: boolean
-  weight: number
   concurrencyLimit: number | null
+  priority: number | null
   proxyMode: ProxyMode
   proxyIds: string[]
-  /** 重新导入时，把上次导入记录的上游工作空间 ID 传给授权站，避免选到别的空间而在 cpr 产生重复账号 */
-  pinWorkspace: boolean
-  /** 导入后自动清理 free 账号：新账号是 free 则删除它；新账号不是 free 则删除同邮箱的 free 账号 */
+  /** 导入时丢弃 free 空间的账号；全部是 free 时本地状态记为 free_only */
   cleanupFree: boolean
-  /** 账号在 cpr 中已有出口代理时复用它，不再按代理策略重新选 */
+  /** 同邮箱已有账号绑定了代理时复用它，不再按代理策略重新选 */
   reuseProxy: boolean
 }
 
 export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
   groupIds: [],
-  enabled: true,
-  weight: 1, // 与 cpr 现有账号的常见值一致
-  concurrencyLimit: null, // 继承 cpr 运行参数
+  concurrencyLimit: null,
+  priority: null,
   proxyMode: 'none',
   proxyIds: [],
-  pinWorkspace: false,
   cleanupFree: false,
   reuseProxy: true,
 }
@@ -49,36 +46,28 @@ export function endpointOf(endpoint: string): string {
 export class SettingsError extends Error {}
 
 const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string' && x.length > 0)
+const isPosIntOrNull = (v: unknown): boolean => v === null || (Number.isInteger(v) && (v as number) >= 1)
 
-/** 校验并规范化用户提交的配置（不访问 cpr）。 */
+/** 校验并规范化用户提交的配置（不访问 sub2api）。 */
 export function normalizeSettings(input: unknown): ImportSettings {
   const o = (input ?? {}) as Record<string, unknown>
   const merged = { ...DEFAULT_IMPORT_SETTINGS, ...o }
   if (!isStringArray(merged.groupIds)) throw new SettingsError('groupIds 必须是字符串数组')
   if (!isStringArray(merged.proxyIds)) throw new SettingsError('proxyIds 必须是字符串数组')
-  if (typeof merged.enabled !== 'boolean') throw new SettingsError('enabled 必须是布尔值')
-  if (typeof merged.pinWorkspace !== 'boolean') throw new SettingsError('pinWorkspace 必须是布尔值')
   if (typeof merged.reuseProxy !== 'boolean') throw new SettingsError('reuseProxy 必须是布尔值')
   if (typeof merged.cleanupFree !== 'boolean') throw new SettingsError('cleanupFree 必须是布尔值')
-  if (!Number.isInteger(merged.weight) || merged.weight < 1 || merged.weight > 100) {
-    throw new SettingsError('weight 必须是 1–100 的整数')
-  }
-  const cl = merged.concurrencyLimit
-  if (cl !== null && !(Number.isInteger(cl) && (cl as number) >= 1)) {
-    throw new SettingsError('concurrencyLimit 必须是正整数或 null（继承 cpr 默认）')
-  }
+  if (!isPosIntOrNull(merged.concurrencyLimit)) throw new SettingsError('concurrencyLimit 必须是正整数或 null（沿用转换站的值）')
+  if (!isPosIntOrNull(merged.priority)) throw new SettingsError('priority 必须是正整数或 null（沿用转换站的值）')
   if (!MODES.includes(merged.proxyMode as ProxyMode)) throw new SettingsError('proxyMode 取值不合法')
   if (merged.proxyMode === 'fixed' && merged.proxyIds.length !== 1) {
     throw new SettingsError('固定代理模式必须恰好选择 1 个代理')
   }
   return {
     groupIds: [...new Set(merged.groupIds)],
-    enabled: merged.enabled,
-    weight: merged.weight as number,
-    concurrencyLimit: cl as number | null,
+    concurrencyLimit: merged.concurrencyLimit as number | null,
+    priority: merged.priority as number | null,
     proxyMode: merged.proxyMode as ProxyMode,
     proxyIds: [...new Set(merged.proxyIds)],
-    pinWorkspace: merged.pinWorkspace,
     cleanupFree: merged.cleanupFree,
     reuseProxy: merged.reuseProxy,
   }
@@ -86,6 +75,8 @@ export function normalizeSettings(input: unknown): ImportSettings {
 
 export interface ResolvedTarget {
   extras: ImportExtras
+  /** 新账号要绑定的代理 ID；不指定时为 undefined */
+  proxyId?: string
   /** 用于日志的说明，不含地址和凭据 */
   description: string
 }
@@ -93,25 +84,25 @@ export interface ResolvedTarget {
 export class ImportSettingsService {
   constructor(
     private readonly repo: Repository,
-    private readonly cpr: CprClient,
+    private readonly sub2api: Sub2apiClient,
   ) {}
 
   get(): ImportSettings {
     return { ...DEFAULT_IMPORT_SETTINGS, ...(this.repo.getSetting<Partial<ImportSettings>>(SETTINGS_KEY) ?? {}) }
   }
 
-  /** 保存前向 cpr 核对分组和代理是否存在。cpr 不可达时拒绝保存，避免存下无效引用。 */
+  /** 保存前向 sub2api 核对分组和代理是否存在。sub2api 不可达时拒绝保存，避免存下无效引用。 */
   async save(input: unknown): Promise<ImportSettings> {
     const settings = normalizeSettings(input)
     if (settings.groupIds.length > 0) {
-      const known = new Set((await this.cpr.listGroups()).map((g) => g.id))
+      const known = new Set((await this.sub2api.listGroups()).map((g) => g.id))
       const bad = settings.groupIds.filter((id) => !known.has(id))
-      if (bad.length > 0) throw new SettingsError(`cpr 中不存在这些分组：${bad.join('、')}`)
+      if (bad.length > 0) throw new SettingsError(`sub2api 中不存在这些分组：${bad.join('、')}`)
     }
     if (settings.proxyIds.length > 0) {
-      const known = new Set((await this.cpr.listProxies()).map((p) => p.id))
+      const known = new Set((await this.sub2api.listProxies()).map((p) => p.id))
       const bad = settings.proxyIds.filter((id) => !known.has(id))
-      if (bad.length > 0) throw new SettingsError(`cpr 中不存在这些代理：${bad.join('、')}`)
+      if (bad.length > 0) throw new SettingsError(`sub2api 中不存在这些代理：${bad.join('、')}`)
     }
     this.repo.setSetting(SETTINGS_KEY, settings)
     this.repo.setSetting(CURSOR_KEY, 0)
@@ -119,27 +110,24 @@ export class ImportSettingsService {
   }
 
   /**
-   * 为一次导入决定分组设置与出口代理。每个账号调用一次。
-   * @param reuseProxyId 该账号在 cpr 中已绑定的代理 ID。开启「复用代理」且该代理仍启用时直接使用，不推进轮换游标。
+   * 为一次导入决定分组、并发、优先级与账号代理。每个邮箱调用一次。
+   * @param reuseProxyId 该邮箱在 sub2api 中已有账号绑定的代理 ID。开启「复用代理」且该代理仍启用时直接使用，不推进轮换游标。
    */
   async resolve(reuseProxyId?: string | null): Promise<ResolvedTarget> {
     const s = this.get()
-    const extras: ImportExtras = {}
-    const notes: string[] = []
-    if (s.groupIds.length > 0) {
-      extras.settings = {
-        enabled: s.enabled,
-        concurrencyLimit: s.concurrencyLimit,
-        weight: s.weight,
-        groupIds: s.groupIds,
-      }
-      notes.push(`分组 ${s.groupIds.length} 个`)
+    const extras: ImportExtras = {
+      groupIds: s.groupIds,
+      concurrency: s.concurrencyLimit,
+      priority: s.priority,
     }
+    const notes: string[] = []
+    if (s.groupIds.length > 0) notes.push(`分组 ${s.groupIds.length} 个`)
+    let proxyId: string | undefined
     let reused = false
     if (s.reuseProxy && reuseProxyId) {
-      const hit = (await this.cpr.listProxies()).find((p) => p.id === reuseProxyId)
+      const hit = (await this.sub2api.listProxies()).find((p) => p.id === reuseProxyId)
       if (hit?.enabled) {
-        extras.outboundProxyId = hit.id
+        proxyId = hit.id
         notes.push(`复用账号已有代理 ${hit.name}（${endpointOf(hit.endpoint)}）`)
         reused = true
       } else {
@@ -149,25 +137,25 @@ export class ImportSettingsService {
     if (reused) {
       // 已复用，不再按策略选代理
     } else if (s.proxyMode === 'fixed') {
-      extras.outboundProxyId = s.proxyIds[0]
-      const hit = (await this.cpr.listProxies()).find((p) => p.id === s.proxyIds[0])
-      notes.push(`固定代理 ${hit ? `${hit.name}（${endpointOf(hit.endpoint)}）` : s.proxyIds[0]}`)
+      proxyId = s.proxyIds[0]
+      const hit = (await this.sub2api.listProxies()).find((p) => p.id === proxyId)
+      notes.push(`固定代理 ${hit ? `${hit.name}（${endpointOf(hit.endpoint)}）` : proxyId}`)
     } else if (s.proxyMode === 'rotate' || s.proxyMode === 'least_used') {
-      const all = (await this.cpr.listProxies()).filter((p) => p.enabled)
+      const all = (await this.sub2api.listProxies()).filter((p) => p.enabled)
       const pool = s.proxyMode === 'rotate' && s.proxyIds.length > 0 ? all.filter((p) => s.proxyIds.includes(p.id)) : all
       if (pool.length === 0) throw new SettingsError('没有可用的启用代理，请检查导入配置')
       if (s.proxyMode === 'least_used') {
         const chosen = pool.reduce((a, b) => (b.accountCount < a.accountCount ? b : a))
-        extras.outboundProxyId = chosen.id
+        proxyId = chosen.id
         notes.push(`代理 ${chosen.name}（${endpointOf(chosen.endpoint)}，最少使用，已绑定 ${chosen.accountCount} 个账号）`)
       } else {
         const cursor = this.repo.getSetting<number>(CURSOR_KEY) ?? 0
         const chosen = pool[cursor % pool.length]
         this.repo.setSetting(CURSOR_KEY, (cursor + 1) % pool.length)
-        extras.outboundProxyId = chosen.id
+        proxyId = chosen.id
         notes.push(`代理 ${chosen.name}（${endpointOf(chosen.endpoint)}，轮换）`)
       }
     }
-    return { extras, description: notes.length ? notes.join('，') : '默认（不指定分组和代理）' }
+    return { extras, proxyId, description: notes.length ? notes.join('，') : '默认（不指定分组和代理）' }
   }
 }
