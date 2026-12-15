@@ -6,6 +6,7 @@ import { api, type Account } from '../api/client'
 import DeleteAccountsModal from '../components/DeleteAccountsModal.vue'
 import ImportDrawer from '../components/ImportDrawer.vue'
 import { confirmDialog, notify } from '../lib/feedback'
+import { formatDateTime, formatPrice, remainingText } from '../lib/plans'
 import { ACCOUNT_STATUS_LABEL, ACCOUNT_STATUS_TAG } from '../lib/status'
 import { appState, bump, locked } from '../stores/appState'
 import { confirmRunSettings } from '../stores/importSettings'
@@ -97,6 +98,22 @@ const columns = computed<DataTableColumns<Account>>(() => [
     title: '状态', key: 'status', width: 140,
     render: (a) => h(NTag, { type: ACCOUNT_STATUS_TAG[a.status], size: 'small', round: true }, { default: () => ACCOUNT_STATUS_LABEL[a.status] }),
   },
+  {
+    title: '套餐', key: 'planType', width: 100,
+    render: (a) => (a.planType ? h(NTag, { size: 'small', round: true }, { default: () => a.planType }) : '—'),
+  },
+  {
+    title: '理论过期时间', key: 'expiresAt', width: 190,
+    render: (a) => {
+      if (!a.expiresAt) return '—'
+      const r = remainingText(a.expiresAt)
+      return h('div', null, [
+        h('div', null, formatDateTime(a.expiresAt)),
+        h(NTag, { size: 'tiny', type: r.level === 'expired' ? 'error' : r.level === 'soon' ? 'warning' : 'default', bordered: false }, { default: () => r.text }),
+      ])
+    },
+  },
+  { title: '价格', key: 'priceCents', width: 90, render: (a) => (a.priceCents === null ? '—' : formatPrice(a.priceCents)) },
   { title: '次数', key: 'attempts', width: 70 },
   {
     title: '最近错误', key: 'error', minWidth: 240,
@@ -138,7 +155,7 @@ onBeforeUnmount(() => { window.clearInterval(poll); window.clearTimeout(searchTi
     </n-space>
 
     <n-data-table
-      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Account) => a.id" :scroll-x="900"
+      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Account) => a.id" :scroll-x="1250"
       v-model:checked-row-keys="checked as never" :bordered="false"
       :pagination="{ page: query.page, pageSize: PAGE_SIZE, itemCount: total, showQuickJumper: true, prefix: ({ itemCount }) => `共 ${itemCount} 条` }"
       @update:page="setQuery({ page: $event })"

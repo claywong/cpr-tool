@@ -12,7 +12,19 @@ export interface Account {
   hasRt: boolean
   /** sub2api 中该邮箱的账号 ID（每个工作空间一条），逗号分隔 */
   sub2apiAccountIds: string | null
+  planType: string | null
+  /** 购买价格，单位为分 */
+  priceCents: number | null
+  /** 理论过期时间，ISO 8601（UTC） */
+  expiresAt: string | null
   updatedAt: string
+}
+
+/** 导入时随本批账号一起保存的购买信息；price 的单位是元。 */
+export interface ImportPlan {
+  planType?: string
+  price?: number
+  expiresAt?: string
 }
 
 export interface Health {
@@ -143,9 +155,9 @@ export const api = {
   guard: () => request<GuardInfo>('/api/guard'),
   saveGuard: (g: GuardSettings) => request<GuardSettings>('/api/guard', { method: 'PUT', body: JSON.stringify(g) }),
   guardCheck: () => request<GuardTick>('/api/guard/check', { method: 'POST' }),
-  importText: (text: string) =>
+  importText: (text: string, plan?: ImportPlan) =>
     request<{ added: number; addedIds: number[]; skipped: { line: number; reason: string }[] }>('/api/accounts/import-text', {
-      method: 'POST', body: JSON.stringify({ text }),
+      method: 'POST', body: JSON.stringify({ text, plan }),
     }),
   removeMany: (ids: number[], deleteRemote: boolean) =>
     request<{ removed: number; sub2apiRemoved: number }>('/api/accounts/delete', {
