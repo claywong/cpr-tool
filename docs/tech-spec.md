@@ -116,7 +116,7 @@ Node v24.6.0、pnpm。Playwright 浏览器开发时执行 `pnpm exec playwright 
 | `sub2api_account_ids` | TEXT NULL | 导入成功后该邮箱在 sub2api 的账号 ID，逗号分隔（每个工作空间一个） |
 | `plan_type` | TEXT NULL | 套餐类型：`team`、`5xteam`、`10xteam`、`plus`、`pro100`、`pro200`、`pro500` |
 | `price_cents` | INTEGER NULL | 购买价格，单位为分 |
-| `expires_at` | TEXT NULL | 理论过期时间，ISO 8601（UTC），精确到秒 |
+| `expires_at` | TEXT NULL | 理论过期时间，ISO 8601（UTC），精确到小时（服务端把分钟与秒取整为 0） |
 | `created_at` / `updated_at` | TEXT | RFC3339 |
 
 表 `jobs`、`job_items`、`settings`、`guard_state`、`guard_events` 同首版。旧库（cpr 版）不兼容：2026-12-15 已清空。
@@ -148,6 +148,7 @@ pending ──► authorizing ──► authorized ──► importing ──►
 | `GET/PUT` | `/api/settings` | 导入配置，字段见 7.2 |
 | `POST` | `/api/accounts/import-text` | 体 `{text, plan?}`，`plan` 为 `{planType?, price?, expiresAt?}`（`price` 单位为元，最多两位小数；`expiresAt` 为 ISO 8601），本批新增账号共用；`plan` 不合法返回 400；返回 `{added, addedIds, skipped}` |
 | `DELETE` | `/api/accounts/:id` | 删除本地账号 |
+| `PATCH` | `/api/accounts/plan` | 体 `{ids, plan}`，ids 为 1–500 个本地账号 ID；`plan` 为 `{planType?, price?, expiresAt?}`，键存在才修改，值为 `null` 表示清空，`expiresAt` 取整到小时；返回 `{updated}` |
 | `POST` | `/api/accounts/delete` | 体 `{ids, deleteRemote?}`，ids 为 1–500 个本地账号 ID；返回 `{removed, sub2apiRemoved}`。`deleteRemote` 为 true 时先删除 sub2api 中同邮箱的全部账号，再删本地；sub2api 删除失败返回 502，本地不删。ids 里有属于运行中任务的账号时返回 409 |
 | `POST` | `/api/jobs` | 体 `{accountIds?, statuses?}`；返回 `{jobId}` |
 | `GET` | `/api/jobs/latest`、`/api/jobs/:id` | 任务摘要与逐账号结果 |
