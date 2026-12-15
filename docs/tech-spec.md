@@ -175,6 +175,25 @@ pending ──► authorizing ──► authorized ──► importing ──►
 
 遇到手机号 / 验证码步骤时，转换站不代提交，该账号以失败结束，原因原样记录。
 
+#### 7.1.1 登录通道
+
+导入配置的 `authProvider` 选择登录通道，每批授权前读取（`AuthSiteRouter`），切换后不需要重启：
+
+| 通道 | 值 | 说明 |
+|---|---|---|
+| 转换站 | `convert` | 7.1 的流程。用 `ws_` 代理池，一个邮箱导出全部工作空间 |
+| Session Studio | `session` | `https://session.ameng2027.xyz/`（`SESSION_SITE_URL`）的「失效重登」，见下 |
+
+Session Studio（`SessionStudioClient`，2026-12-15 用一个真实账号实测）：
+
+1. 点击「失效重登」，往 `#relogin-input` 填入每行 `邮箱----密码----MFA密钥`；多账号时把 `#relogin-concurrency` 设为 2；点击 `#start-relogin`，再点 `#confirm-relogin`。
+2. 监听页面对 `POST /api/v1/relogin` 的响应（NDJSON：`progress`、`result`）。请求体带 `email`，`result.payload.credential` 存在为成功，否则读 `message`、`detail`、`stage` 作为失败原因。
+3. 出现邮箱验证码或手机验证弹窗时，点取消，该账号记为失败。
+4. 全部账号有结果后，选 `#relogin-export-format` 的 `sub2api`，点 `#download-relogin-results`，按邮箱取条目。
+5. 补全站点导出缺少的 `client_id`（取访问令牌的 `client_id`，没有则用默认值）、`expires_at`（取访问令牌的 `exp`）、`organization_id`（取 id_token 里的默认组织），使条目与转换站导出一致。
+
+与转换站的区别：不用代理池，出口是站点自己的 IP；一次登录只返回一个工作空间（实测 Business）；站点按名额排队，实测单个账号约 25–30 秒。
+
 ### 7.2 导入 sub2api（`JobRunner.importOne`）
 
 导入配置（界面「导入配置」，存 SQLite `settings` 表）：
@@ -225,7 +244,8 @@ pending ──► authorizing ──► authorized ──► importing ──►
 | `TOOL_TOKEN` | 否 | 设置后启用 API 鉴权（D10） |
 | `TOOL_HOST` | 否 | 默认 `127.0.0.1` |
 | `TOOL_PORT` | 否 | 默认 `3210` |
-| `AUTH_SITE_URL` | 否 | 默认 `https://convert.yaoheqi.xyz/` |
+| `AUTH_SITE_URL` | 否 | 转换站地址，默认 `https://convert.yaoheqi.xyz/` |
+| `SESSION_SITE_URL` | 否 | Session Studio 地址，默认 `https://session.ameng2027.xyz/` |
 | `BATCH_SIZE` | 否 | 默认 10 |
 | `BATCH_TIMEOUT_MS` | 否 | 默认 20 分钟 |
 | `HEADLESS` | 否 | 默认 `true` |
