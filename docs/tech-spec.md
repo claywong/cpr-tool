@@ -183,6 +183,7 @@ pending ──► authorizing ──► authorized ──► importing ──►
 |---|---|
 | `groupIds` | 新建账号加入的分组；空表示不加入。已有账号不改分组 |
 | `concurrencyLimit` / `priority` | 覆盖新建账号的并发、优先级；`null` 沿用转换站导出的值 |
+| `rateMultiplier` | 新建账号的计费倍率，默认 `0.2`；`null` 沿用转换站导出的值。导入请求里写入每个账号的 `rate_multiplier` |
 | `proxyMode` + `proxyIds` | 新建账号的代理策略：`none` 不指定；`fixed` 固定一个；`rotate` 按顺序轮换（游标存库）；`least_used` 选启用且 `account_count` 最少的 |
 | `reuseProxy`（默认开） | 同邮箱已有账号绑定了启用的代理时，新建账号沿用它，不推进轮换 |
 | `cleanupFree`（默认关） | 导入前丢弃计划类型为 free 的账号条目；全部是 free 时记 `free_only`，不导入 |
@@ -197,7 +198,8 @@ pending ──► authorizing ──► authorized ──► importing ──►
 4. 更新：对每个已有账号 `PUT /accounts/:id`（传新凭据，`status=active`），再 `clear-error`。分组与代理保持不变。
 5. 新建：按 7.2 配置决定代理；`POST /accounts/data` 导入（附分组、并发、优先级）；导入后再查同邮箱账号，与导入前对比得到新账号 ID；有代理时 `bulk-update` 绑定。
 6. 导入结果未知（网络错误）：重新查询；新账号全在则继续，否则记 `import_unknown`。
-7. 最后读回该邮箱账号，记录对应工作空间的账号 ID，状态置 `imported`，清除暂存。
+7. 读回该邮箱账号，对每个新建或更新的账号调用 `POST /accounts/:id/models/sync-upstream` 取上游支持的全部模型，再用 `bulk-update` 把 `credentials.model_mapping` 整体设为这些模型（每个模型映射到自身，其他凭据字段不变）。同步失败只记日志，不影响导入结果。
+8. 记录对应工作空间的账号 ID，状态置 `imported`，清除暂存。
 
 | 响应 | 动作 |
 |---|---|
