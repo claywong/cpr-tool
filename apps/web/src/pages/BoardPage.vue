@@ -194,6 +194,7 @@ const okTag = (ok: boolean | null | undefined) => (ok === null || ok === undefin
   <performance-panel
     :performance="board?.performance ?? null"
     :upstream-error-percent-max="board?.thresholds?.upstreamErrorRatePercentMax ?? null"
+    :range-label="rangeLabel"
   />
 
   <n-card :title="`流量趋势（每 ${bucketText} 一个点，${rangeLabel}，不含未结束的时间段）`" size="small">

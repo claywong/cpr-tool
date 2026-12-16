@@ -162,6 +162,8 @@ export interface BoardThresholds {
 /** 每个账号最近一个窗口内的性能（窗口长度是 sub2api 的设置，4code.us 为 60 分钟）。 */
 export interface BoardAccountPerf {
   id: string; name: string; platform: string; group: string; state: BoardAccountState | null
+  /** 当前使用并发、账号并发上限（总并发）、当前排队数；实时值，不随性能窗口变化 */
+  inUse: number; capacity: number; waiting: number
   upstreamTotal: number; upstreamFailures: number; upstreamRateLimited: number
   /** 0–100 */
   upstreamPercent: number | null

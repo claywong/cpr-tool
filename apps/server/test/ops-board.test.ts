@@ -224,9 +224,10 @@ describe('看板数据整理', () => {
     expect(p.rows[0]).toMatchObject({
       upstreamFailures: 133, upstreamTotal: 1177, upstreamRateLimited: 131, upstreamPercent: 11.3,
       ttftMs: 12190, tps: 14.6, perfPaused: true, perfReason: 'tps', state: 'error', statisticsStatus: '',
+      inUse: 5, capacity: 5, waiting: 3,
     })
     expect(p.rows[1]).toMatchObject({ statisticsStatus: 'ready', statisticsAt: iso(-30) })
-    expect(p.rows[2]).toMatchObject({ upstreamTotal: 40, ttftMs: null, tps: null, statisticsStatus: 'pending' })
+    expect(p.rows[2]).toMatchObject({ inUse: 10, capacity: 10, upstreamTotal: 40, ttftMs: null, tps: null, statisticsStatus: 'pending' })
   })
 })
 

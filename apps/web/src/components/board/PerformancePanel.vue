@@ -10,7 +10,7 @@ import { formatCst } from '../../lib-time'
  * 上游错误比例超过 sub2api 的上游错误率阈值时标红。
  * @author wangzhong
  */
-const props = defineProps<{ performance: BoardPerformance | null; upstreamErrorPercentMax: number | null }>()
+const props = defineProps<{ performance: BoardPerformance | null; upstreamErrorPercentMax: number | null; rangeLabel: string }>()
 
 const activeOnly = ref(true)
 
@@ -28,7 +28,7 @@ const windowText = computed(() => {
   const p = props.performance
   if (!p?.windowStart || !p.windowEnd) return ''
   const minutes = Math.round((Date.parse(p.windowEnd) - Date.parse(p.windowStart)) / 60_000)
-  return `最近 ${minutes} 分钟：${formatCst(p.windowStart).slice(11, 16)} – ${formatCst(p.windowEnd).slice(11, 16)}`
+  return `sub2api 固定窗口，最近 ${minutes} 分钟：${formatCst(p.windowStart).slice(11, 16)} – ${formatCst(p.windowEnd).slice(11, 16)}`
 })
 const summary = computed(() => {
   const all = props.performance?.rows ?? []
@@ -76,6 +76,15 @@ const columns: DataTableColumns<BoardAccountPerf> = [
   { title: '账号', key: 'name', minWidth: 200, ellipsis: { tooltip: true } },
   { title: '状态', key: 'state', width: 150, render: stateCell },
   { title: '平台', key: 'platform', width: 90 },
+  {
+    title: '并发（使用/总）', key: 'inUse', width: 130, sorter: nullLast((r) => r.inUse),
+    render: (r) => {
+      const total = r.capacity > 0 ? fmtInt(r.capacity) : '∞'
+      const text = `${fmtInt(r.inUse)}/${total}`
+      if (r.capacity > 0 && r.inUse >= r.capacity) return h(NTag, { type: 'warning', size: 'small', round: true, bordered: false }, { default: () => text })
+      return r.inUse > 0 ? h('b', { style: 'font-variant-numeric: tabular-nums' }, text) : muted(text)
+    },
+  },
   { title: '上游请求', key: 'upstreamTotal', width: 100, sorter: nullLast((r) => r.upstreamTotal), render: (r) => fmtInt(r.upstreamTotal) },
   { title: '上游错误（比例）', key: 'upstreamPercent', width: 150, sorter: nullLast((r) => r.upstreamPercent), render: errorCell },
   {
@@ -99,6 +108,8 @@ const columns: DataTableColumns<BoardAccountPerf> = [
       <span class="muted">上游错误比例 &gt; {{ upstreamErrorPercentMax ?? '—' }}% 标红（sub2api 的上游错误率阈值）</span>
     </template>
     <p class="muted" style="margin: 0 0 8px">
+      统计窗口由 sub2api 的设置 account-performance.window_minutes 决定，接口不接受时间参数，所以不随页面顶部的时间范围（{{ rangeLabel }}）变化。
+      并发列显示「当前使用/总并发」，是实时值；占满时标橙，「∞」表示该账号没有设并发上限。
       平均 TTFT 只统计流式请求。Token 速度 = 每个请求的输出 token 数 ÷ 请求总耗时，再取平均。上游错误包含被上游限流的次数。
       TTFT 与 token 速度由 sub2api 在后台计算，显示「统计中」时，下一次刷新才有值。
     </p>

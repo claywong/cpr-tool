@@ -22,6 +22,12 @@ export interface AccountPerfRow {
   platform: string
   group: string
   state: AccountState | null
+  /** 当前使用并发（实时，不随窗口变化） */
+  inUse: number
+  /** 账号并发上限（总并发） */
+  capacity: number
+  /** 当前排队数 */
+  waiting: number
   /** 窗口内的上游 HTTP 响应数 */
   upstreamTotal: number
   upstreamFailures: number
@@ -63,6 +69,9 @@ function toPerfRow(a: ConcurrencyRow, p: Raw): AccountPerfRow {
     platform: a.platform,
     group: a.group,
     state: a.state ?? null,
+    inUse: a.inUse,
+    capacity: a.capacity,
+    waiting: a.waiting,
     upstreamTotal: num(up.total),
     upstreamFailures: num(up.failures),
     upstreamRateLimited: num(up.rate_limited),
