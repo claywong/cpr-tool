@@ -1,7 +1,7 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import type { Component } from 'vue'
 import {
-  PeopleOutline, PlayCircleOutline, ServerOutline, ShieldCheckmarkOutline, SettingsOutline,
+  PeopleOutline, PlayCircleOutline, PulseOutline, ServerOutline, ShieldCheckmarkOutline, SettingsOutline,
 } from '@vicons/ionicons5'
 
 /**
@@ -35,6 +35,10 @@ export const routes: RouteRecordRaw[] = [
   {
     path: '/guard', name: 'guard', component: () => import('../pages/GuardPage.vue'),
     meta: { title: '守护', group: '运行', icon: ShieldCheckmarkOutline },
+  },
+  {
+    path: '/board', name: 'board', component: () => import('../pages/BoardPage.vue'),
+    meta: { title: '运维看板', group: '监控', icon: PulseOutline },
   },
   {
     path: '/settings', name: 'settings', component: () => import('../pages/SettingsPage.vue'),

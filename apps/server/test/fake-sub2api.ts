@@ -55,7 +55,7 @@ export interface FakeSub2api {
   /** 这些账号 ID 删除时返回 HTTP 200 但在 errors 里报失败 */
   deleteErrorIds: number[]
   /** POST /accounts/performance 返回的性能汇总，按账号 ID；缺省为无采样 */
-  performance: Record<number, { degradation_percent: number | null; quality_samples: number; paused?: boolean }>
+  performance: Record<number, { degradation_percent?: number | null; quality_samples?: number; paused?: boolean; [k: string]: unknown }>
   /** GET /account-quality-plans 返回的计划 */
   qualityPlans: { account_id: number; enabled: boolean }[]
   /** 设为 true 时 /accounts/performance 返回 503 */
@@ -69,6 +69,10 @@ export interface FakeSub2api {
   registerOnUnknown: boolean
   /** 导入接口还要返回多少次 500（之后恢复正常） */
   import500: number
+  /** GET /ops/<key> 返回的 data，key 含查询串（例如 dashboard/snapshot-v2?time_range=1h）；缺少时返回 404 */
+  ops: Record<string, unknown>
+  /** 每次 GET /ops/* 的 key */
+  opsCalls: string[]
   /** 向桩里放入一个 openai oauth 账号 */
   seed(email: string, opts?: SeedOptions): FakeAccount
   close(): Promise<void>
@@ -131,6 +135,8 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
     nextImport: 'ok',
     registerOnUnknown: false,
     import500: 0,
+    ops: {},
+    opsCalls: [],
     proxies: [
       { id: 1, name: 'a', protocol: 'http', host: '10.0.0.1', port: 8001, status: 'active', extraCount: 3 },
       { id: 2, name: 'b', protocol: 'socks5', host: '10.0.0.2', port: 8002, status: 'active', extraCount: 1 },
@@ -163,6 +169,12 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
     const url = new URL(req.url ?? '/', 'http://x')
     const path = url.pathname.replace(/^\/api\/v1\/admin/, '')
 
+    if (req.method === 'GET' && path.startsWith('/ops/')) {
+      const key = path.slice('/ops/'.length) + url.search
+      state.opsCalls.push(key)
+      if (!(key in state.ops)) return send(404, { code: 404, message: 'ops 数据未准备' })
+      return ok(state.ops[key])
+    }
     if (req.method === 'POST' && path === '/accounts/performance') {
       void readBody(req).then((body) => {
         if (state.failPerformance) return send(503, { code: 503, message: 'Performance metrics unavailable' })
@@ -328,6 +340,7 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
       credentials_status: { has_refresh_token: Boolean(a.credentials.refresh_token) },
       extra: a.extra,
       group_ids: a.group_ids,
+      groups: a.group_ids.map((id) => ({ id, name: `g${id}`, platform: 'openai' })),
       created_at: a.created_at,
     }
   }

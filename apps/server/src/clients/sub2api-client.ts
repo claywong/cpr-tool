@@ -76,6 +76,13 @@ export interface Sub2apiGroup {
   platform: string
 }
 
+/** 账号所属的一个分组。 */
+export interface Sub2apiAccountGroup {
+  id: string
+  name: string
+  platform: string
+}
+
 export interface Sub2apiProxy {
   id: string
   name: string
@@ -399,6 +406,51 @@ export class Sub2apiClient {
       method: 'POST',
       body: JSON.stringify({ account_ids: accountIds.map(Number), credentials: { model_mapping } }),
     })
+  }
+
+  /**
+   * 读取全部平台、全部账号所属的分组（只读，自动翻页），key 是账号 ID。
+   * 运维接口只给每个账号一个展示分组，看板按分组汇总时需要完整的归属。
+   */
+  async listAccountGroups(): Promise<Map<string, Sub2apiAccountGroup[]>> {
+    const out = new Map<string, Sub2apiAccountGroup[]>()
+    for (let page = 1; page <= 100; page += 1) {
+      const body = await this.mustCall(`/accounts?page=${page}&page_size=100`, '查询 sub2api 账号分组')
+      const data = (body.data ?? {}) as { items?: Record<string, unknown>[]; pages?: number }
+      const items = data.items ?? []
+      for (const i of items) {
+        const groups = (Array.isArray(i.groups) ? i.groups : []) as Record<string, unknown>[]
+        out.set(String(i.id), groups.map((g) => ({ id: String(g.id), name: String(g.name ?? ''), platform: String(g.platform ?? '') })))
+      }
+      if (page >= (data.pages ?? 1) || items.length === 0) break
+    }
+    return out
+  }
+
+  /**
+   * 读取一批账号最近窗口内的性能统计（平均 TTFT、token 速度、上游错误），key 是账号 ID。
+   * 接口一次最多 100 个账号，这里按 100 个一批并行请求。接口是 POST，但只读。失败时抛出异常。
+   */
+  async getAccountPerformance(accountIds: string[]): Promise<Map<string, Record<string, unknown>>> {
+    const out = new Map<string, Record<string, unknown>>()
+    const batches: string[][] = []
+    for (let i = 0; i < accountIds.length; i += 100) batches.push(accountIds.slice(i, i + 100))
+    const bodies = await Promise.all(batches.map((ids) => this.mustCall('/accounts/performance', '查询 sub2api 账号性能', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids: ids.map(Number) }),
+    })))
+    for (const body of bodies) {
+      const data = body.data
+      const items = (Array.isArray(data) ? data : Object.values((data ?? {}) as Record<string, unknown>)) as Record<string, unknown>[]
+      for (const i of items) out.set(String(i.account_id), i)
+    }
+    return out
+  }
+
+  /** 读取一个只读的运维监控接口（GET /ops/<path>），返回 data 字段。失败时抛出异常。 */
+  async getOps(path: string): Promise<unknown> {
+    const body = await this.mustCall(`/ops/${path}`, '查询 sub2api 监控数据')
+    return body.data ?? null
   }
 
   /** 用新凭据更新已有账号，并恢复为 active、清除错误状态。失败时抛出异常。 */

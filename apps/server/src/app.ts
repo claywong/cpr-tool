@@ -9,10 +9,12 @@ import type { AppConfig } from './config'
 import { FieldCrypto } from './db/crypto'
 import { Repository } from './db/repository'
 import { registerApi } from './routes/api'
+import { registerBoardApi } from './routes/board'
 import { registerGuardApi } from './routes/guard'
 import { GuardService } from './services/guard'
 import { ImportSettingsService } from './services/import-settings'
 import { JobRunner } from './services/job-runner'
+import { OpsBoardService } from './services/ops-board'
 
 /**
  * 组装应用：Fastify 同时提供 /api/* 与前端静态文件（前后端一体化）。
@@ -84,6 +86,7 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
 
   registerApi(app, { repo, sub2api: client, runner, importSettings })
   registerGuardApi(app, guard, repo)
+  registerBoardApi(app, new OpsBoardService(client))
 
   if (existsSync(config.publicDir)) {
     await app.register(fastifyStatic, { root: config.publicDir })
