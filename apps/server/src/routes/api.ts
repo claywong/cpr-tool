@@ -132,16 +132,25 @@ export function registerApi(app: FastifyInstance, { repo, sub2api, runner, impor
     return ok({ updated: repo.updatePlan(ids as number[], patch.value) })
   })
 
-  /** 删除 sub2api 中的账号（单个或多个，不可恢复）。ids 是 sub2api 账号 ID。任务运行中不允许。 */
+  /**
+   * 删除 sub2api 中的账号（单个或多个，不可恢复）。ids 是 sub2api 账号 ID。任务运行中不允许。
+   * localIds 非空时，sub2api 删除成功后同步删除这些本地账号；sub2api 删除失败时本地保持原样。
+   */
   app.post('/api/sub2api/accounts/delete', async (req, reply) => {
-    const ids = ((req.body ?? {}) as { ids?: unknown }).ids
+    const body = (req.body ?? {}) as { ids?: unknown; localIds?: unknown }
+    const ids = body.ids
     if (!Array.isArray(ids) || ids.length === 0 || ids.length > 500 || !ids.every((i) => typeof i === 'string' && /^\d+$/.test(i))) {
       return fail(reply, 400, 'ids 必须是 1–500 个 sub2api 账号 ID（数字字符串）')
     }
+    const localIds = body.localIds ?? []
+    if (!Array.isArray(localIds) || localIds.length > 500 || !localIds.every(Number.isInteger)) {
+      return fail(reply, 400, 'localIds 必须是不超过 500 个整数')
+    }
     if (runner.currentJobId() !== null) return fail(reply, 409, '任务运行中，暂不能删除 sub2api 账号')
     try {
-      await sub2api.deleteAccounts([...new Set(ids as string[])])
-      return ok({ deleted: new Set(ids as string[]).size })
+      const unique = [...new Set(ids as string[])]
+      await sub2api.deleteAccounts(unique)
+      return ok({ deleted: unique.length, localRemoved: repo.deleteMany([...new Set(localIds as number[])]) })
     } catch (e) {
       return fail(reply, 502, e instanceof Error ? e.message : '删除 sub2api 账号失败')
     }

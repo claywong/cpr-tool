@@ -41,6 +41,18 @@ export interface Sub2apiDegradation {
   planEnabled: boolean
 }
 
+export interface UsageWindow {
+  percent: number
+  resetAt: string | null
+}
+
+/** 5h / 周限使用率快照（sub2api 定期采集，不是实时值） */
+export interface AccountUsage {
+  fiveHour: UsageWindow | null
+  sevenDay: UsageWindow | null
+  updatedAt: string | null
+}
+
 export interface Sub2apiAccount {
   id: string
   email: string | null
@@ -56,6 +68,7 @@ export interface Sub2apiAccount {
   priority: number | null
   concurrency: number | null
   currentConcurrency: number | null
+  usage: AccountUsage | null
   hasRefreshToken: boolean
   addedAt: string
   /** 降智检测情况；查询失败时为 null */
@@ -238,8 +251,9 @@ export const api = {
     Object.entries(q).forEach(([k, v]) => v !== undefined && v !== '' && p.set(k, String(v)))
     return request<{ items: Sub2apiAccount[]; page: PageMeta }>(`/api/sub2api/accounts?${p}`)
   },
-  deleteSub2apiAccounts: (ids: string[]) =>
-    request<{ deleted: number }>('/api/sub2api/accounts/delete', { method: 'POST', body: JSON.stringify({ ids }) }),
+  /** localIds 非空时，同步删除这些本地账号 */
+  deleteSub2apiAccounts: (ids: string[], localIds: number[] = []) =>
+    request<{ deleted: number; localRemoved: number }>('/api/sub2api/accounts/delete', { method: 'POST', body: JSON.stringify({ ids, localIds }) }),
   getSettings: () => request<ImportSettings>('/api/settings'),
   saveSettings: (s: ImportSettings) => request<ImportSettings>('/api/settings', { method: 'PUT', body: JSON.stringify(s) }),
   sub2apiOptions: () => request<{ groups: Sub2apiGroup[]; proxies: Sub2apiProxy[] }>('/api/sub2api/options'),

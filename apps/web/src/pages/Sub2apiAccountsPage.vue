@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref, watch } from 'vue'
-import { NButton, NCard, NDataTable, NInput, NSpace, NTag, NTooltip, type DataTableColumns } from 'naive-ui'
+import { NAlert, NButton, NCard, NCheckbox, NDataTable, NInput, NModal, NSpace, NTag, NTooltip, type DataTableColumns } from 'naive-ui'
 import { api, type Sub2apiAccount, type Sub2apiProxy, type PageMeta } from '../api/client'
 import { confirmDialog, notify } from '../lib/feedback'
 import { formatCst } from '../lib-time'
@@ -44,6 +44,25 @@ function degradationCell(a: Sub2apiAccount) {
   return h('span', { class: 'muted', title: d.planEnabled ? '已建检测计划，窗口内还没有可统计的探测结果' : '没有启用的质量检测计划' }, d.planEnabled ? '无数据' : '未检测')
 }
 
+/** 使用率列：<70% 绿，70–90% 黄，≥90% 红；重置时间已过时快照已失效，显示「已重置」 */
+function usageCell(a: Sub2apiAccount, which: 'fiveHour' | 'sevenDay') {
+  const w = a.usage?.[which]
+  if (!w) return h('span', { class: 'muted' }, '—')
+  const percent = Math.round(w.percent)
+  const detail = `${w.resetAt ? `重置时间 ${formatCst(w.resetAt)}` : '无重置时间'}；快照更新于 ${a.usage?.updatedAt ? formatCst(a.usage.updatedAt) : '未知'}`
+  if (w.resetAt && new Date(w.resetAt).getTime() < Date.now()) {
+    return h(NTooltip, null, {
+      trigger: () => h(NTag, { size: 'small', round: true }, { default: () => '已重置' }),
+      default: () => `快照里是 ${percent}%，但重置时间已过，当前用量未知。${detail}`,
+    })
+  }
+  const type = percent >= 90 ? 'error' : percent >= 70 ? 'warning' : 'success'
+  return h(NTooltip, null, {
+    trigger: () => h(NTag, { size: 'small', round: true, type }, { default: () => `${percent}%` }),
+    default: () => detail,
+  })
+}
+
 function proxyCell(a: Sub2apiAccount) {
   const id = a.outboundProxyId
   if (id === null) return '—'
@@ -83,21 +102,28 @@ async function reimport(a: Sub2apiAccount) {
   }
 }
 
-/** 删除 sub2api 账号（单个或勾选的多个），不可恢复。 */
-async function removeAccounts(list: Sub2apiAccount[]) {
+/** 待确认删除的 sub2api 账号；null 表示弹窗关闭 */
+const pendingDelete = ref<Sub2apiAccount[] | null>(null)
+/** 是否同步删除本地账号，每次打开弹窗都默认选中 */
+const alsoLocal = ref(true)
+/** 待删账号对应的本地账号 ID（去重；没有本地账号的行不计） */
+const pendingLocalIds = computed(() => [...new Set((pendingDelete.value ?? []).flatMap((a) => (a.localAccountId === null ? [] : [a.localAccountId])))])
+
+function askRemove(list: Sub2apiAccount[]) {
   if (list.length === 0) return
-  const names = list.slice(0, 5).map((a) => a.email ?? a.name).join('、')
-  const ok = await confirmDialog({
-    title: '删除 sub2api 账号',
-    content: `将从 sub2api 删除 ${list.length} 个账号（${names}${list.length > 5 ? ` 等` : ''}），不可恢复。本地账号记录不会删除。继续？`,
-    positiveText: '删除',
-    danger: true,
-  })
-  if (!ok) return
+  alsoLocal.value = true
+  pendingDelete.value = list
+}
+
+/** 删除 sub2api 账号（单个或勾选的多个），不可恢复；可同步删除本地账号。 */
+async function removeAccounts() {
+  const list = pendingDelete.value
+  if (!list || list.length === 0) return
   deleting.value = true
   try {
-    const r = await api.deleteSub2apiAccounts(list.map((a) => a.id))
-    notify.success(`已删除 sub2api 账号 ${r.deleted} 个`)
+    const r = await api.deleteSub2apiAccounts(list.map((a) => a.id), alsoLocal.value ? pendingLocalIds.value : [])
+    notify.success(`已删除 sub2api 账号 ${r.deleted} 个${alsoLocal.value ? `，同步删除本地账号 ${r.localRemoved} 个` : ''}`)
+    pendingDelete.value = null
     checked.value = []
     await load()
   } catch (e) {
@@ -131,6 +157,8 @@ const columns = computed<DataTableColumns<Sub2apiAccount>>(() => [
     title: '并发', key: 'concurrency', width: 90,
     render: (a) => h('span', { title: '当前使用 / 并发上限' }, `${a.currentConcurrency ?? '—'} / ${a.concurrency ?? '—'}`),
   },
+  { title: '5h', key: 'usage5h', width: 80, render: (a) => usageCell(a, 'fiveHour') },
+  { title: '周限', key: 'usage7d', width: 80, render: (a) => usageCell(a, 'sevenDay') },
   { title: '可调度', key: 'enabled', width: 70, render: (a) => (a.enabled ? '是' : '否') },
   { title: '添加时间', key: 'addedAt', width: 170, sorter: true, sortOrder: sortOrderOf('created_at'), render: (a) => h('span', { class: 'muted' }, formatCst(a.addedAt)) },
   {
@@ -139,7 +167,7 @@ const columns = computed<DataTableColumns<Sub2apiAccount>>(() => [
       a.localAccountId !== null
         ? h(NButton, { size: 'small', disabled: locked.value, title: locked.value ? '任务运行中' : `本地账号状态：${a.localStatus}`, onClick: () => reimport(a) }, { default: () => '重新导入' })
         : null,
-      h(NButton, { size: 'small', type: 'error', secondary: true, disabled: locked.value || deleting.value, title: locked.value ? '任务运行中' : '从 sub2api 删除', onClick: () => removeAccounts([a]) }, { default: () => '删除' }),
+      h(NButton, { size: 'small', type: 'error', secondary: true, disabled: locked.value || deleting.value, title: locked.value ? '任务运行中' : '从 sub2api 删除', onClick: () => askRemove([a]) }, { default: () => '删除' }),
     ]),
   },
 ])
@@ -170,16 +198,41 @@ onMounted(() => { void loadProxies(); void load() })
     </template>
     <n-space style="margin-bottom: 12px">
       <n-input v-model:value="search" placeholder="搜索邮箱或名称" clearable style="width: 260px" />
-      <n-button type="error" secondary :disabled="locked || deleting || !checked.length" :loading="deleting" @click="removeAccounts(items.filter((a) => checked.includes(a.id)))">
+      <n-button type="error" secondary :disabled="locked || deleting || !checked.length" :loading="deleting" @click="askRemove(items.filter((a) => checked.includes(a.id)))">
         删除选中（{{ checked.length }}）
       </n-button>
     </n-space>
     <n-data-table
-      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Sub2apiAccount) => a.id" :scroll-x="1400" :bordered="false"
+      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Sub2apiAccount) => a.id" :scroll-x="1560" :bordered="false"
       v-model:checked-row-keys="checked as never"
       :pagination="{ page, pageSize: meta.pageSize, itemCount: meta.total, prefix: ({ itemCount }) => `共 ${itemCount} 条` }"
       @update:page="page = $event"
       @update:sorter="onSorter"
     />
+
+    <n-modal
+      :show="pendingDelete !== null" preset="card" title="删除 sub2api 账号" style="width: min(480px, 92vw)"
+      :mask-closable="!deleting" :close-on-esc="!deleting" @update:show="!$event && !deleting && (pendingDelete = null)"
+    >
+      <template v-if="pendingDelete">
+        <p style="margin-top: 0">将从 sub2api 删除 {{ pendingDelete.length }} 个账号，不可恢复。</p>
+        <ul class="muted" style="max-height: 160px; overflow: auto; padding-left: 18px">
+          <li v-for="a in pendingDelete.slice(0, 8)" :key="a.id">{{ a.email ?? a.name }}</li>
+          <li v-if="pendingDelete.length > 8">… 另有 {{ pendingDelete.length - 8 }} 个</li>
+        </ul>
+        <n-checkbox v-model:checked="alsoLocal" :disabled="deleting">
+          同步删除本地账号（{{ pendingLocalIds.length }} 个）
+        </n-checkbox>
+        <n-alert v-if="alsoLocal && pendingLocalIds.length" type="warning" style="margin-top: 10px">
+          本地账号含密码和 TOTP 密钥，删除后不能重新导入。
+        </n-alert>
+      </template>
+      <template #footer>
+        <n-space justify="end">
+          <n-button :disabled="deleting" @click="pendingDelete = null">取消</n-button>
+          <n-button type="error" :loading="deleting" @click="removeAccounts">{{ alsoLocal ? '删除 sub2api 并同步删除本地' : '仅删除 sub2api' }}</n-button>
+        </n-space>
+      </template>
+    </n-modal>
   </n-card>
 </template>

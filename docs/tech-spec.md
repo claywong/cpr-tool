@@ -143,7 +143,8 @@ pending ──► authorizing ──► authorized ──► importing ──►
 |---|---|---|
 | `GET` | `/api/health` | 返回版本、`sub2api` 连通性（调用 `GET /accounts?page_size=1`）、各状态计数、运行中任务 |
 | `GET` | `/api/accounts` | 分页、按 `status` 和邮箱过滤；不返回密码、MFA 密钥、令牌 |
-| `GET` | `/api/sub2api/accounts` | 分页列出 sub2api 的 openai oauth 账号；邮箱对得上本地账号的行带 `localAccountId`、`localStatus` |
+| `GET` | `/api/sub2api/accounts` | 分页列出 sub2api 的 openai oauth 账号；邮箱对得上本地账号的行带 `localAccountId`、`localStatus`；每行带 `usage`（5h、周限使用率快照，取自账号 `extra.codex_5h_used_percent` / `codex_7d_used_percent` 及对应 `reset_at`，没有时为 null） |
+| `POST` | `/api/sub2api/accounts/delete` | 体 `{ids, localIds?}`，ids 为 1–500 个 sub2api 账号 ID（数字字符串）；返回 `{deleted, localRemoved}`。`localIds` 非空时，sub2api 删除成功后同步删除这些本地账号；sub2api 删除失败返回 502，本地不删。任务运行中返回 409 |
 | `GET` | `/api/sub2api/options` | 返回 `{groups, proxies}`（只读） |
 | `GET/PUT` | `/api/settings` | 导入配置，字段见 7.2 |
 | `POST` | `/api/accounts/import-text` | 体 `{text, plan?}`，`plan` 为 `{planType?, price?, expiresAt?}`（`price` 单位为元，最多两位小数；`expiresAt` 为 ISO 8601），本批新增账号共用；`plan` 不合法返回 400；返回 `{added, addedIds, skipped}` |
@@ -292,7 +293,7 @@ cpr-tool/
 侧边栏多页面（路由即菜单）：
 
 1. **本地账号**：粘贴导入、状态过滤、搜索、运行、重试、删除（可同步删除 sub2api）。
-2. **sub2api 账号**：只读列出 sub2api 的 openai oauth 账号（`GET /api/sub2api/accounts`），显示套餐、工作空间、代理 ID、状态与错误原因归类；邮箱对得上本地账号的行有「重新导入」。
+2. **sub2api 账号**：只读列出 sub2api 的 openai oauth 账号（`GET /api/sub2api/accounts`），显示套餐、工作空间、代理 ID、状态与错误原因归类；邮箱对得上本地账号的行有「重新导入」；显示 5h 与周限使用率（快照，重置时间已过时显示「已重置」）；删除时弹窗默认选中「同步删除本地账号」。
 3. **运行任务**：开始/停止、逐账号进度、实时日志（SSE）。
 4. **守护**：见第 16 章。
 5. **导入配置**：分组、并发、优先级、代理策略、丢弃 free。

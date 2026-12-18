@@ -24,6 +24,22 @@ interface Envelope {
   data?: unknown
 }
 
+/** 一个用量窗口的快照：来自 sub2api 账号 extra 里的 codex_*_used_percent / codex_*_reset_at。 */
+export interface UsageWindow {
+  /** 已用百分比（0–100） */
+  percent: number
+  /** 窗口重置时间；没有时为 null */
+  resetAt: string | null
+}
+
+/** 账号的 5 小时窗口与周（7 天）窗口使用率快照；sub2api 没有返回的窗口为 null。 */
+export interface AccountUsage {
+  fiveHour: UsageWindow | null
+  sevenDay: UsageWindow | null
+  /** 快照更新时间（codex_usage_updated_at） */
+  updatedAt: string | null
+}
+
 export interface Sub2apiAccount {
   id: string
   /** 来自 credentials.email / extra.email，缺失时回退到账号名 */
@@ -48,6 +64,8 @@ export interface Sub2apiAccount {
   concurrency: number | null
   /** 当前正在使用的并发数；接口未返回时为 null */
   currentConcurrency: number | null
+  /** 5h / 周限使用率快照；sub2api 没有返回任何窗口时为 null */
+  usage: AccountUsage | null
   hasRefreshToken: boolean
   addedAt: string
 }
@@ -493,3 +511,19 @@ function toAccount(i: Record<string, unknown>): Sub2apiAccount {
 function errMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
+    usage: toUsage(extra),
+function toUsageWindow(extra: Record<string, unknown>, key: '5h' | '7d'): UsageWindow | null {
+  const percent = extra[`codex_${key}_used_percent`]
+  if (typeof percent !== 'number' || !Number.isFinite(percent)) return null
+  const resetAt = extra[`codex_${key}_reset_at`]
+  return { percent, resetAt: typeof resetAt === 'string' && resetAt ? resetAt : null }
+}
+
+function toUsage(extra: Record<string, unknown>): AccountUsage | null {
+  const fiveHour = toUsageWindow(extra, '5h')
+  const sevenDay = toUsageWindow(extra, '7d')
+  if (!fiveHour && !sevenDay) return null
+  const updated = extra.codex_usage_updated_at
+  return { fiveHour, sevenDay, updatedAt: typeof updated === 'string' && updated ? updated : null }
+}
+

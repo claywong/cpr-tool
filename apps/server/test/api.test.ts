@@ -74,12 +74,12 @@ describe('API：sub2api 账号与本地账号对照、重新导入', () => {
     const a = fake.seed('a@example.com')
     const b = fake.seed('b@example.com')
     const c = fake.seed('c@example.com')
-    const del = (ids: unknown) => json('POST', '/api/sub2api/accounts/delete', { ids })
+    const del = (ids: unknown, localIds?: unknown) => json('POST', '/api/sub2api/accounts/delete', { ids, localIds })
 
-    expect((await del([String(a.id)])).data).toEqual({ deleted: 1 })
+    expect((await del([String(a.id)])).data).toEqual({ deleted: 1, localRemoved: 0 })
     expect(fake.accounts.map((x) => x.id)).toEqual([b.id, c.id])
     expect((await del([String(a.id)])).code).toBe(200) // 已不存在：视为成功
-    expect((await del([String(b.id), String(c.id)])).data).toEqual({ deleted: 2 })
+    expect((await del([String(b.id), String(c.id)])).data).toEqual({ deleted: 2, localRemoved: 0 })
     expect(fake.accounts).toEqual([])
 
     fake.deleteErrorIds.push(99)
@@ -89,6 +89,26 @@ describe('API：sub2api 账号与本地账号对照、重新导入', () => {
     for (const bad of [[], 'x', ['1x'], [1], Array.from({ length: 501 }, (_, i) => String(i + 1))]) {
       expect((await del(bad)).code).toBe(40001)
     }
+    for (const bad of ['x', [1.5], ['1'], Array.from({ length: 501 }, (_, i) => i + 1)]) {
+      expect((await del(['1'], bad)).code).toBe(40001)
+    }
+  })
+
+  it('删除 sub2api 账号时可同步删除本地账号；sub2api 删除失败时本地保持原样', async () => {
+    const add = async (email: string) => (await json('POST', '/api/accounts/import-text', { text: `${email}----pw----SECRET` })).data.addedIds[0] as number
+    const [l1, l2, l3] = [await add('a@example.com'), await add('b@example.com'), await add('c@example.com')]
+    const a = fake.seed('a@example.com')
+    const b = fake.seed('b@example.com')
+    const localCount = async () => (await json('GET', '/api/accounts')).data.total
+
+    expect((await json('POST', '/api/sub2api/accounts/delete', { ids: [String(a.id)], localIds: [l1, l1] })).data).toEqual({ deleted: 1, localRemoved: 1 })
+    expect(await localCount()).toBe(2)
+
+    fake.deleteErrorIds.push(b.id)
+    const r = await json('POST', '/api/sub2api/accounts/delete', { ids: [String(b.id)], localIds: [l2] })
+    expect(r.code).toBe(50201)
+    expect(await localCount()).toBe(2) // 本地保持原样
+    expect(l3).toBeGreaterThan(0)
   })
 
   it('账号列表附带降智检测情况：未检测 / 无数据 / 正常 / 降智；性能接口失败时为 null', async () => {

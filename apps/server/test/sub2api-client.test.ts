@@ -71,6 +71,20 @@ describe('Sub2apiClient（对 sub2api 桩）', () => {
     expect(a).toMatchObject({ concurrency: 50, currentConcurrency: 3 })
   })
 
+  it('listAccounts 映射 5h 与周限使用率快照；缺少字段时为 null', async () => {
+    const a = fake.seed('a@example.com')
+    a.extra = { ...a.extra, codex_5h_used_percent: 42, codex_5h_reset_at: '2026-12-18T10:00:00+08:00', codex_7d_used_percent: 7.5, codex_7d_reset_at: '2026-12-23T23:00:00+08:00', codex_usage_updated_at: '2026-12-18T02:00:00Z' }
+    fake.seed('b@example.com')
+    const c = new Sub2apiClient(fake.url, 'KEY', { retries: 0 })
+    const items = (await c.listAccounts({})).items
+    expect(items.find((i) => i.email === 'a@example.com')?.usage).toEqual({
+      fiveHour: { percent: 42, resetAt: '2026-12-18T10:00:00+08:00' },
+      sevenDay: { percent: 7.5, resetAt: '2026-12-23T23:00:00+08:00' },
+      updatedAt: '2026-12-18T02:00:00Z',
+    })
+    expect(items.find((i) => i.email === 'b@example.com')?.usage).toBeNull()
+  })
+
   it('listAccounts 映射字段：邮箱、工作空间、套餐、代理、错误原因；支持搜索和状态过滤', async () => {
     fake.seed('alice@example.com', { workspace: 'ws_1', plan: 'team', proxyId: 2 })
     fake.seed('bob@example.com', { status: 'error', errorMessage: 'Token revoked (401)' })
