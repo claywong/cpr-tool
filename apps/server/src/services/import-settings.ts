@@ -27,6 +27,8 @@ export interface ImportSettings {
   cleanupFree: boolean
   /** 同邮箱已有账号绑定了代理时复用它，不再按代理策略重新选 */
   reuseProxy: boolean
+  /** 导入后把账号的密码与 2FA 密钥登记到 sub2api 的凭证运营（用于巡检与自动重登） */
+  registerCredentialOps: boolean
 }
 
 export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
@@ -39,6 +41,7 @@ export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
   proxyIds: [],
   cleanupFree: false,
   reuseProxy: true,
+  registerCredentialOps: true,
 }
 
 const SETTINGS_KEY = 'import'
@@ -62,6 +65,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
   if (!isStringArray(merged.groupIds)) throw new SettingsError('groupIds 必须是字符串数组')
   if (!isStringArray(merged.proxyIds)) throw new SettingsError('proxyIds 必须是字符串数组')
   if (typeof merged.reuseProxy !== 'boolean') throw new SettingsError('reuseProxy 必须是布尔值')
+  if (typeof merged.registerCredentialOps !== 'boolean') throw new SettingsError('registerCredentialOps 必须是布尔值')
   if (typeof merged.cleanupFree !== 'boolean') throw new SettingsError('cleanupFree 必须是布尔值')
   if (!isPosIntOrNull(merged.concurrencyLimit)) throw new SettingsError('concurrencyLimit 必须是正整数或 null（沿用转换站的值）')
   if (!isPosIntOrNull(merged.priority)) throw new SettingsError('priority 必须是正整数或 null（沿用转换站的值）')
@@ -84,6 +88,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
     proxyIds: [...new Set(merged.proxyIds)],
     cleanupFree: merged.cleanupFree,
     reuseProxy: merged.reuseProxy,
+    registerCredentialOps: merged.registerCredentialOps,
   }
 }
 

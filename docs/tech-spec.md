@@ -207,6 +207,7 @@ Session Studio（`SessionStudioClient`，2026-12-15 用一个真实账号实测�
 | `proxyMode` + `proxyIds` | 新建账号的代理策略：`none` 不指定；`fixed` 固定一个；`rotate` 按顺序轮换（游标存库）；`least_used` 选启用且 `account_count` 最少的 |
 | `reuseProxy`（默认开） | 同邮箱已有账号绑定了启用的代理时，新建账号沿用它，不推进轮换 |
 | `cleanupFree`（默认关） | 导入前丢弃计划类型为 free 的账号条目；全部是 free 时记 `free_only`，不导入 |
+| `registerCredentialOps`（默认开） | 导入或更新账号后，调用 `POST /api/v1/admin/account-ops/token-guard-v2/accounts`，把登录邮箱、密码、2FA 密钥登记到 sub2api 凭证运营（`credential_mode=password_totp`，开启巡检与自动重登）。同邮箱每个工作空间账号各登记一次；失败只写运行日志，不影响导入。sub2api 需先初始化凭据加密 |
 
 保存配置前向 sub2api 核对分组和代理是否存在。
 

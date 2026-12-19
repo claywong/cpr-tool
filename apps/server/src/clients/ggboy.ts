@@ -1,0 +1,351 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+
+const origin = 'https://wzyp.cn'
+const token = 'GGBoy'
+const shop = origin + '/shop/' + token
+
+export interface Product {
+  page?: number
+  key: string
+  title: string
+  price: number // 分
+  stock: number
+  min: number
+  minutes: number
+  reason: string
+}
+
+export interface Checkout {
+  channel: number
+  channelName: string
+  juuid: string
+  password: string
+}
+
+const duration = '(半个?小时|一小时|两小时|\\d+(?:\\.\\d+)?(?:小时|h|分钟|min|分))'
+const quality = '(?:不?降智|智商)'
+const guarantee = '(?:质保|包|保)'
+const period = new RegExp(
+  [
+    guarantee + '(?:购买后?|下单后?|付款后?)?' + duration + '内?' + quality,
+    guarantee + quality + duration,
+    quality + '质保' + duration,
+    duration + '质保' + quality,
+  ].join('|'),
+  'gi',
+)
+
+export function warrantyMinutes(title: string): number {
+  const s = title.normalize('NFKC').toLowerCase().replace(/\s/g, '')
+  if (!s.includes('team') || !/(?:^|[^\d.])(?:5|10)[x倍]|teamx(?:5|10)(?!\d)/.test(s)) return 0
+  if (
+    /不(?:提供|支持)?(?:包|保|质保|售后).{0,12}(?:降智|智商)|默认降智|(?:降智|智商).{0,6}(?:不包|不保|不质保|不售后)|无任何质保/.test(
+      s,
+    )
+  )
+    return 0
+  const values = Array.from(s.matchAll(period), (m) => {
+    const t = m.slice(1).find(Boolean)!
+    if (t.startsWith('半')) return 30
+    if (t === '一小时') return 60
+    if (t === '两小时') return 120
+    return Math.floor(parseFloat(t) * (/小时|h/.test(t) ? 60 : 1))
+  })
+  return values.length ? Math.min(...values) : 0
+}
+
+function cents(raw: unknown) {
+  if (!/^\d{1,8}(\.\d{1,2})?$/.test(String(raw))) return 0
+  return Math.round(Number(raw) * 100)
+}
+type Row = Record<string, any>
+function product(r: Row): Product {
+  const title = String(r.name ?? r.title ?? '')
+  const key = String(r.goods_key ?? '')
+  const minutes = warrantyMinutes(title)
+  const price = cents(r.real_price ?? r.price)
+  const stock = Number(r.stock ?? r.stock_count ?? r.extend?.stock_count ?? -1)
+  const min = Number(r.extend?.limit_count || 1)
+  const reason =
+    !/^[\w-]{3,80}$/.test(key) || !price || !Number.isInteger(min) || min < 1
+      ? '商品数据不完整'
+      : r.status != null && Number(r.status) !== 1
+        ? '下架'
+        : !minutes
+          ? '套餐或降智质保不匹配'
+          : minutes < 30
+            ? '质保不足30分钟'
+            : !Number.isSafeInteger(stock) || stock < min
+              ? '库存未知或不足'
+              : ''
+  return { key, title, minutes, price, stock, min, reason }
+}
+
+export function paymentUrl(raw: string) {
+  const u = new URL(raw)
+  if (!['https://wzyp.cn', 'https://pay.ldxp.cn'].includes(u.origin) || u.username || u.password) throw Error('付款链接异常')
+  return u.href
+}
+
+// 只保留固定分类和数值状态码，不复制上游返回的联系方式、查询密码或支付链接。
+export class CheckoutError extends Error {
+  constructor(
+    message: string,
+    readonly trade = '',
+  ) {
+    super(message)
+  }
+}
+
+function rejection(data: Row) {
+  const text = String(data.msg ?? data.message ?? '')
+  const reason = /保护您的卡密安全/.test(text)
+    ? '需要会话验证'
+    : /查询密码|安全密码/.test(text)
+      ? '查询密码不符合要求'
+      : /联系方式|手机号|邮箱/.test(text)
+        ? '联系方式不符合要求'
+        : /验证码|人机验证/.test(text)
+          ? '店铺要求人工验证'
+          : /库存|缺货|售罄/.test(text)
+            ? '库存不足'
+            : /支付渠道|支付方式/.test(text)
+              ? '支付渠道不可用'
+              : '店铺返回错误'
+  const code = /^-?\d{1,8}$/.test(String(data.code)) ? '（代码 ' + data.code + '）' : ''
+  return new CheckoutError(reason + code)
+}
+
+function validateContact(value: string, format: string) {
+  const checks: Record<string, RegExp> = {
+    any: /^.{6,64}$/u,
+    email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
+    mobile: /^1\d{10}$/,
+    qq: /^\d{5,12}$/,
+    wechat: /^[a-zA-Z][-_a-zA-Z0-9]{5,19}$/,
+  }
+  if (!Object.hasOwn(checks, format) || !checks[format].test(value)) throw Error('联系方式不符合商品要求')
+}
+
+export type Solver = (image: Buffer) => Promise<string>
+
+// 类型声明只收路径，运行时同样接受 Buffer。
+type Ocr = { classification(image: string | Buffer): Promise<unknown> }
+let ocr: Promise<Ocr> | undefined
+/** 本地 OCR 识别 4 位验证码。首次调用才加载模型，加载失败不影响其他功能。 */
+export const recognize: Solver = async (image) => {
+  ocr ??= import('ddddocr-node').then(({ DdddOcr }) => new DdddOcr() as unknown as Ocr)
+  return String(await (await ocr).classification(image)).replace(/\s/g, '')
+}
+
+const sessionTtl = 900000 // PHPSESSID 约 24 分钟，提前续期
+const sessionCooldown = 300000 // 识别失败后冷却，避免触发店铺风控
+const orderPage = origin + '/order'
+
+export class Shop {
+  private readonly visitorId = randomBytes(8).toString('hex')
+  private readonly cookies = new Map<string, string>()
+  private next = 0
+  private verifiedAt = 0
+  private retryAt = 0
+  constructor(
+    private readonly http: typeof fetch = fetch,
+    private readonly pace = 1000,
+    private readonly queryPassword?: string,
+    private readonly contact = '',
+    private readonly solve: Solver = recognize,
+  ) {}
+
+  private async send(href: string, body: Row | undefined, ref: string) {
+    const url = new URL(href, origin)
+    if (url.origin !== origin || !url.pathname.startsWith('/shopApi/')) throw Error('店铺地址异常')
+    const at = Math.max(this.next, Date.now())
+    this.next = at + this.pace
+    if (at > Date.now()) await delay(at - Date.now())
+    const cookie = [...this.cookies].map(([k, v]) => k + '=' + v).join('; ')
+    const r = await this.http(url.href, {
+      method: body ? 'POST' : 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        Visitorid: this.visitorId,
+        Origin: origin,
+        Referer: ref,
+        'Content-Type': 'application/json',
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    })
+    for (const line of r.headers?.getSetCookie?.() ?? []) {
+      const [pair] = line.split(';')
+      const i = pair.indexOf('=')
+      if (i > 0) this.cookies.set(pair.slice(0, i).trim(), pair.slice(i + 1))
+    }
+    if (r.status === 403) throw new CheckoutError('店铺要求人工验证（HTTP 403）')
+    if (!r.ok) throw new CheckoutError('店铺请求失败（HTTP ' + r.status + '）')
+    return r
+  }
+
+  private async request(path: string, body?: Row, ref = shop) {
+    const r = await this.send(path, body, ref)
+    if (!body) return r.text()
+    const data = (await r.json().catch(() => null)) as Row | null
+    if (!data || typeof data !== 'object') throw new CheckoutError('店铺响应格式异常')
+    if (data.code !== 1 || !data.data) throw rejection(data)
+    return data.data
+  }
+
+  /** 取卡密前必须先过验证码并按联系方式查询订单，店铺才在该会话内放行 Order/info。 */
+  private async session() {
+    if (!this.contact || Date.now() - this.verifiedAt < sessionTtl) return
+    if (Date.now() < this.retryAt) throw new CheckoutError('店铺会话验证冷却中，稍后重试')
+    for (let i = 0; i < 3; i++) {
+      const c = await this.request('/shopApi/Common/captchaStart', { code: '' }, orderPage)
+      const image = Buffer.from(await (await this.send(c.img_url, undefined, orderPage)).arrayBuffer())
+      const code = await this.solve(image).catch(() => '')
+      if (!/^[A-Za-z0-9]{4}$/.test(code)) continue
+      const sign = createHash('md5')
+        .update(createHash('md5').update(code + c.ip).digest('hex') + 'JING')
+        .digest('hex')
+      const checked = await this.request(c.check_url, { code, sign }, orderPage).catch((e) => {
+        if (/HTTP/.test(String(e?.message))) throw e
+        return null
+      })
+      if (!checked?.ticket) continue
+      const keywords = this.contact
+      await this.request('/shopApi/Order/list', { status: 999, current: 1, pageSize: 1, keywords, ticket: checked.ticket }, orderPage)
+      this.verifiedAt = Date.now()
+      return
+    }
+    this.retryAt = Date.now() + sessionCooldown
+    throw new CheckoutError('验证码识别失败，稍后重试')
+  }
+
+  private async page(current: number) {
+    const data = await this.request('/shopApi/Shop/goodsList', {
+      token,
+      current,
+      pageSize: 50,
+      goods_type: 'card',
+      keywords: '',
+      category_id: '',
+    })
+    const rows: Row[] = Array.isArray(data) ? data : data.list
+    if (!Array.isArray(rows)) throw Error('商品页缺失')
+    return { rows, total: data.total }
+  }
+
+  async catalog(): Promise<Product[]> {
+    const products = new Map<string, Product>()
+    for (let current = 1; current <= 50; current++) {
+      const { rows, total } = await this.page(current)
+      for (const r of rows) {
+        const p = product(r)
+        if (products.has(p.key)) throw Error('商品分页发生变化')
+        products.set(p.key, { ...p, page: current })
+      }
+      if (total != null ? products.size === Number(total) : rows.length < 50)
+        return [...products.values()].sort((a, b) => a.price - b.price)
+      if (!rows.length) break
+    }
+    throw Error('店铺列表不完整')
+  }
+
+  async prepare(p: Product, quantity = p.min, contact?: string): Promise<Checkout> {
+    const channels: Row[] = await this.request('/shopApi/Shop/getUserChannel', { token })
+    const candidates = channels.filter((c) => c.status == null || Number(c.status) === 1)
+    const pick = (pattern: RegExp) => candidates.find((c) => pattern.test([c.show_name, c.name, c.code].join(' ')))
+    const ali = pick(/支付宝|alipay/i)
+    const channel = Number((ali ?? pick(/微信|wechat|wxpay/i))?.id)
+    if (!Number.isSafeInteger(channel) || channel <= 0) throw Error('无付款渠道')
+    const script: string = await this.request('/shopApi/Shop/buyerBlackJs?token=' + token)
+    const src = script.match(/iframe\.src\s*=\s*['"]([^'"]+)/)?.[1] ?? '/shopApi/common/buyerBlackIframe'
+    const frame: string = await this.request(src)
+    const juuid = frame.match(/\bjuuid\s*=\s*['"]([\w-]{1,32})['"]/)?.[1]
+    if (!juuid) throw Error('无付款身份')
+    const d = await this.request('/shopApi/Shop/goodsInfo', { goods_key: p.key, trade_no: '' }, origin + '/item/' + p.key)
+    if (contact !== undefined) validateContact(contact, String(d.contact_format || 'any').toLowerCase())
+    const x = product({ ...d, goods_key: d.goods_key ?? p.key })
+    if (
+      d.user?.nickname !== token ||
+      Number(d.status) !== 1 ||
+      x.key !== p.key ||
+      x.title !== p.title ||
+      x.price !== p.price ||
+      x.min !== p.min ||
+      (x.stock >= 0 && x.stock < quantity) ||
+      d.extend?.query_password_status == null
+    )
+      throw Error('商品发生变化')
+    // 商品详情经常没有库存。重新读取候选所在的整店分页，移页或库存不足时放弃本轮。
+    const updated = (await this.page(p.page ?? 1)).rows.map(product).find((item) => item.key === p.key)
+    if (
+      !updated ||
+      updated.reason ||
+      updated.stock < quantity ||
+      updated.price !== p.price ||
+      updated.min !== p.min ||
+      updated.title !== p.title
+    )
+      throw Error('商品库存或价格变化')
+    return {
+      juuid,
+      channel,
+      channelName: ali ? '支付宝' : '微信',
+      password: Number(d.extend.query_password_status) === 1 ? this.queryPassword || randomBytes(5).toString('hex') : '',
+    }
+  }
+
+  async buy(p: Product, quantity: number, contact: string, c: Checkout) {
+    const r = await this.request(
+      '/shopApi/Pay/order',
+      {
+        goods_key: p.key,
+        quantity,
+        contact,
+        channel_id: c.channel,
+        query_password: c.password,
+        coupon_code: '',
+        select_cards_ids: [],
+        extend: { juuid: c.juuid },
+      },
+      origin + '/item/' + p.key,
+    )
+    const trade = String(r.trade_no ?? '')
+    if (!/^[\w-]{1,160}$/.test(trade)) throw new CheckoutError('店铺未返回有效订单号')
+    try {
+      return { trade, url: paymentUrl(r.payurl ?? r.pay_url), amount: cents(r.total_amount) }
+    } catch {
+      throw new CheckoutError('店铺未返回可信付款链接', trade)
+    }
+  }
+
+  async delivery(o: {
+    trade: string
+    password: string
+    key: string
+    amount: number
+    quantity: number
+  }): Promise<string[] | 'closed' | 'paid' | null> {
+    await this.session()
+    const info = () =>
+      this.request('/shopApi/Order/info', { trade_no: o.trade, query_password: o.password, dump: 1 }, orderPage)
+    const d = await info().catch(async (e) => {
+      if (!this.contact || !String(e?.message).startsWith('需要会话验证')) throw e
+      this.verifiedAt = 0
+      await this.session()
+      return info()
+    })
+    if (String(d.trade_no) !== o.trade) throw Error('订单号不匹配')
+    if ([2, 3].includes(Number(d.status))) return 'closed'
+    if (Number(d.status) !== 1) return null
+    if (d.goods?.goods_key !== o.key || cents(d.total_amount) !== o.amount || Number(d.quantity) !== o.quantity)
+      throw Error('订单内容不匹配')
+    const cards = d.response?.cards
+    if (!Array.isArray(cards) || cards.length < o.quantity) return 'paid'
+    if (cards.length !== o.quantity || !cards.every((c) => typeof c === 'string' && !/[\r\n]/.test(c.trim())))
+      throw Error('交付格式异常')
+    return cards.map((c) => c.trim())
+  }
+}

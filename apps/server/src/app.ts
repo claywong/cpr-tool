@@ -1,3 +1,7 @@
+import { Restock } from './services/restock'
+import { Feishu } from './clients/feishu'
+import { Shop } from './clients/ggboy'
+import { registerRestockApi } from './routes/restock'
 import fastifyStatic from '@fastify/static'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { timingSafeEqual } from 'node:crypto'
@@ -25,6 +29,7 @@ export interface BuiltApp {
   repo: Repository
   runner: JobRunner
   guard: GuardService
+  restock: Restock
 }
 
 export interface BuildOptions {
@@ -85,6 +90,9 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
   }
 
   registerApi(app, { repo, sub2api: client, runner, importSettings })
+  const shop = new Shop(fetch, 1000, config.restock?.queryPassword, config.restock?.contact)
+  const restock = new Restock(repo, client, runner, shop, new Feishu(config.restock ?? {}), config.restock?.contact ?? '')
+  registerRestockApi(app, restock)
   registerGuardApi(app, guard, repo)
   registerBoardApi(app, new OpsBoardService(client))
 
@@ -98,7 +106,8 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
 
   app.addHook('onClose', async () => {
     guard.stop()
+    await restock.stop()
     repo.close()
   })
-  return { app, repo, runner, guard }
+  return { app, repo, runner, guard, restock }
 }

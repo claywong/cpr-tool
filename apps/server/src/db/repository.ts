@@ -135,6 +135,11 @@ export class Repository {
 
   private migrate(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS purchases (
+        id TEXT PRIMARY KEY, group_id TEXT NOT NULL, active INTEGER NOT NULL,
+        created INTEGER NOT NULL, amount INTEGER NOT NULL, payload BLOB NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS purchase_active_group ON purchases(group_id) WHERE active=1;
       CREATE TABLE IF NOT EXISTS accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         email TEXT NOT NULL UNIQUE,
@@ -429,6 +434,47 @@ export class Repository {
     this.db
       .prepare('INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json')
       .run(key, JSON.stringify(value))
+  }
+
+  purchases<T>(all = false): T[] {
+    const rows = this.db
+      .prepare(
+        'SELECT payload FROM purchases ' +
+          (all ? 'WHERE active=1 OR created >= ?' : 'WHERE active=1') +
+          ' ORDER BY created DESC',
+      )
+      .all(...(all ? [Date.now() - 30 * 86400000] : [])) as { payload: Buffer }[]
+    return rows.map((row) => JSON.parse(this.crypto.decrypt(row.payload)) as T)
+  }
+
+  // 跨重启保留每一笔预留。订单链接与查询密码只写密文。
+  savePurchase(
+    order: { id: string; group: string; created: number; amount: number },
+    active: boolean,
+    reserve?: { since: number; budget: number },
+  ) {
+    this.db
+      .transaction(() => {
+        if (reserve) {
+          const { spent } = this.db
+            .prepare('SELECT COALESCE(SUM(amount),0) spent FROM purchases WHERE created>=? OR active=1')
+            .get(reserve.since) as { spent: number }
+          if (spent + order.amount > reserve.budget) throw Error('超过预算')
+        }
+        this.db
+          .prepare(
+            'INSERT INTO purchases VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET active=excluded.active,amount=excluded.amount,payload=excluded.payload',
+          )
+          .run(
+            order.id,
+            order.group,
+            Number(active),
+            order.created,
+            order.amount,
+            this.crypto.encrypt(JSON.stringify(order)),
+          )
+      })
+      .immediate()
   }
 
   // ---------- jobs ----------

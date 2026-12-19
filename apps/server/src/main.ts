@@ -18,7 +18,7 @@ async function main(): Promise<void> {
     }
     throw e
   }
-  const { app, guard } = await buildApp({
+  const { app, guard, restock } = await buildApp({
     config,
     authSite: {
       convert: new PlaywrightAuthSiteClient(config.authSiteUrl, config.headless),
@@ -33,6 +33,7 @@ async function main(): Promise<void> {
   }
   await app.listen({ host: config.host, port: config.port })
   guard.start()
+  restock.start()
 }
 
 void main()

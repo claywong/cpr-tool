@@ -48,6 +48,10 @@ export interface FakeSub2api {
   bulkUpdates: { account_ids: number[]; proxy_id?: number; credentials?: Record<string, unknown> }[]
   /** 上游模型同步返回的模型；设为 null 时同步返回 502 */
   upstreamModels: string[] | null
+  /** 每次 POST /account-ops/token-guard-v2/accounts 的请求体 */
+  credentialOps: Record<string, unknown>[]
+  /** 设为 true 时登记凭证运营返回 400（模拟未初始化凭据加密） */
+  failCredentialOps: boolean
   /** 被批量删除的账号 ID */
   deleted: number[]
   /** 设为 true 时 batch-delete 返回 500 */
@@ -126,6 +130,8 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
     updates: [],
     bulkUpdates: [],
     upstreamModels: ['m-a', 'm-b', 'm-c'],
+    credentialOps: [],
+    failCredentialOps: false,
     deleted: [],
     failDelete: false,
     deleteErrorIds: [],
@@ -290,6 +296,14 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
           if (b.credentials) a.credentials = { ...a.credentials, ...b.credentials }
         }
         ok({ success: b.account_ids.length, failed: 0 })
+      })
+      return
+    }
+    if (path === '/account-ops/token-guard-v2/accounts' && req.method === 'POST') {
+      void readBody(req).then((body) => {
+        if (state.failCredentialOps) return send(400, { code: 400, message: 'credential encryption is not initialized' })
+        state.credentialOps.push(body)
+        send(201, { code: 0, message: 'success', data: { account_id: body.account_id } })
       })
       return
     }

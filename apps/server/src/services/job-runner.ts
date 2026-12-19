@@ -11,6 +11,8 @@ import type { ImportSettingsService } from './import-settings'
  * @author wangzhong
  */
 export interface JobOptions {
+  /** 仅内部补货任务使用。不得从普通任务的 HTTP 请求透传。 */
+  purchaseGroup?: string
   ids?: number[]
   statuses?: AccountStatus[]
 }
@@ -91,10 +93,10 @@ export class JobRunner extends EventEmitter {
 
       for (const s of importOnly) {
         if (this.stopRequested) break
-        await this.importOne(jobId, s, s.rt as string)
+        await this.importOne(jobId, s, s.rt as string, opts.purchaseGroup)
       }
       for (let i = 0; i < needAuth.length && !this.stopRequested; i += this.cfg.batchSize) {
-        await this.authAndImport(jobId, needAuth.slice(i, i + this.cfg.batchSize))
+        await this.authAndImport(jobId, needAuth.slice(i, i + this.cfg.batchSize), opts.purchaseGroup)
       }
     } catch (e) {
       this.log(jobId, `任务异常：${scrub(e instanceof Error ? e.message : String(e))}`)
@@ -129,7 +131,7 @@ export class JobRunner extends EventEmitter {
     return true
   }
 
-  private async authAndImport(jobId: number, batch: AccountSecrets[]): Promise<void> {
+  private async authAndImport(jobId: number, batch: AccountSecrets[], purchaseGroup?: string): Promise<void> {
     for (const s of batch) {
       this.repo.incAttempts(s.id)
       this.setState(jobId, s, 'authorizing', null)
@@ -183,7 +185,7 @@ export class JobRunner extends EventEmitter {
         this.repo.saveRt(s.id, staged)
         this.setState(jobId, s, 'authorized', null)
         if (this.stopRequested) continue
-        await this.importOne(jobId, s, staged)
+        await this.importOne(jobId, s, staged, purchaseGroup)
       } else {
         this.fail(jobId, s, 'auth_failed', r?.errorMessage ?? '授权失败')
       }
@@ -195,7 +197,7 @@ export class JobRunner extends EventEmitter {
    * - sub2api 里已有同邮箱、同工作空间的账号：更新其凭据，保留原分组与代理。
    * - 其余新建，并按「导入配置」绑定代理（同邮箱已有账号绑定了代理时优先复用）。
    */
-  private async importOne(jobId: number, s: AccountSecrets, staged: string): Promise<void> {
+  private async importOne(jobId: number, s: AccountSecrets, staged: string, purchaseGroup?: string): Promise<void> {
     let incoming: DataAccount[]
     try {
       incoming = JSON.parse(staged) as DataAccount[]
@@ -203,6 +205,10 @@ export class JobRunner extends EventEmitter {
       return this.fail(jobId, s, 'import_failed', '暂存的授权结果损坏，请重新授权')
     }
     const cfg = this.importSettings.get()
+    if (purchaseGroup) {
+      incoming = incoming.filter(a => ['team','business'].includes(String(a.credentials?.plan_type).toLowerCase()))
+      if (incoming.length !== 1) return this.fail(jobId, s, 'import_failed', '采购账号没有唯一的 Team 工作空间')
+    }
     if (cfg.cleanupFree) incoming = incoming.filter((a) => !isFree(a))
     if (incoming.length === 0) {
       return this.freeOnly(jobId, s, '授权结果只有 free 空间，已按「清理 free」丢弃，没有导入')
@@ -210,6 +216,7 @@ export class JobRunner extends EventEmitter {
     this.setState(jobId, s, 'importing', null)
     try {
       const before = await this.sub2api.findAccountsByEmail(s.email)
+      if (purchaseGroup && before.length) return this.fail(jobId, s, 'import_failed', '采购邮箱重复，未覆盖')
       const byWorkspace = new Map(before.flatMap((a) => (a.upstreamAccountId ? [[a.upstreamAccountId, a] as const] : [])))
       const toUpdate = incoming.filter((a) => byWorkspace.has(wsOf(a)))
       const toCreate = incoming.filter((a) => !byWorkspace.has(wsOf(a)))
@@ -220,13 +227,14 @@ export class JobRunner extends EventEmitter {
       }
       if (toUpdate.length > 0) this.log(jobId, `${s.email}：更新 ${toUpdate.length} 个已有账号的凭据`)
       if (toCreate.length > 0) {
-        const created = await this.createAccounts(jobId, s, toCreate, before)
+        const created = await this.createAccounts(jobId, s, toCreate, before, purchaseGroup)
         if (created) return this.fail(jobId, s, created.status, created.message)
       }
       const after = await this.sub2api.findAccountsByEmail(s.email)
       const wanted = new Set(incoming.map(wsOf))
       const ids = after.filter((a) => a.upstreamAccountId && wanted.has(a.upstreamAccountId)).map((a) => a.id)
       await this.syncModels(jobId, s, ids)
+      if (cfg.registerCredentialOps) await this.enrollCredentialOps(jobId, s, ids)
       this.repo.markImported(s.id, ids)
       this.repo.setJobItem(jobId, s.id, 'imported', null)
       this.emit('event', {
@@ -243,6 +251,7 @@ export class JobRunner extends EventEmitter {
     s: AccountSecrets,
     toCreate: DataAccount[],
     before: Sub2apiAccount[],
+    purchaseGroup?: string,
   ): Promise<{ status: AccountStatus; message: string } | null> {
     const boundProxy = before.find((a) => a.outboundProxyId)?.outboundProxyId ?? null
     let target
@@ -258,7 +267,8 @@ export class JobRunner extends EventEmitter {
       ...(target.extras.priority ? { priority: target.extras.priority } : {}),
       ...(target.extras.rateMultiplier != null ? { rate_multiplier: target.extras.rateMultiplier } : {}),
     }))
-    const outcome = await this.sub2api.importAccounts(accounts, target.extras)
+    const extras = purchaseGroup ? { ...target.extras, groupIds: [purchaseGroup] } : target.extras
+    const outcome = await this.sub2api.importAccounts(accounts, extras)
     const beforeIds = new Set(before.map((a) => a.id))
     if (outcome.kind === 'rejected') return { status: 'import_failed', message: outcome.message }
     const after = await this.lookup(s.email)
@@ -288,6 +298,21 @@ export class JobRunner extends EventEmitter {
         this.log(jobId, `${s.email}：账号 ${id} 已同步 ${models.length} 个上游模型`)
       } catch (e) {
         this.log(jobId, `${s.email}：账号 ${id} 同步上游模型失败，沿用现有模型：${scrub(e instanceof Error ? e.message : String(e))}`)
+      }
+    }
+  }
+
+  /**
+   * 把账号的登录密码与 2FA 密钥登记到 sub2api 的凭证运营。同邮箱的每个工作空间账号各登记一次。
+   * 失败只记日志，不影响导入结果（常见原因：sub2api 还没初始化凭据加密）。
+   */
+  private async enrollCredentialOps(jobId: number, s: AccountSecrets, accountIds: string[]): Promise<void> {
+    for (const id of accountIds) {
+      try {
+        await this.sub2api.enrollCredentialOps(id, { email: s.email, password: s.password, mfaSecret: s.mfaSecret })
+        this.log(jobId, `${s.email}：账号 ${id} 已登记凭证运营`)
+      } catch (e) {
+        this.log(jobId, `${s.email}：账号 ${id} 登记凭证运营失败：${scrub(e instanceof Error ? e.message : String(e), [s.password, s.mfaSecret])}`)
       }
     }
   }

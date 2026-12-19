@@ -28,6 +28,7 @@ describe('normalizeSettings', () => {
     [{ proxyMode: 'fixed', proxyIds: [] }, '恰好选择 1 个'],
     [{ groupIds: 'g' }, 'groupIds'],
     [{ cleanupFree: 'yes' }, 'cleanupFree'],
+    [{ registerCredentialOps: 1 }, 'registerCredentialOps'],
     [{ reuseProxy: 1 }, 'reuseProxy'],
   ])('拒绝非法输入 %j', (input, msg) => {
     expect(() => normalizeSettings(input)).toThrow(SettingsError)

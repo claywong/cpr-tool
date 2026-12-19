@@ -286,6 +286,43 @@ describe('JobRunner', () => {
     })
   })
 
+  describe('凭证运营登记', () => {
+    it('默认开启：导入后为每个账号登记邮箱、密码与 2FA 密钥', async () => {
+      add('alice@example.com')
+      await run()
+      expect(fake.credentialOps).toEqual([expect.objectContaining({
+        account_id: fake.accounts[0].id, login_email: 'alice@example.com', credential_mode: 'password_totp',
+        proxy_source: 'account', password: 'pw-alice@example.com', totp_secret: 'MFASECRET', enabled: true, auto_relogin_enabled: true,
+      })])
+    })
+
+    it('更新已有账号时也登记', async () => {
+      const old = fake.seed('alice@example.com', { workspace: 'ws_p_alice', status: 'error', errorMessage: 'Token revoked' })
+      add('alice@example.com')
+      await run()
+      expect(fake.credentialOps.map((b) => b.account_id)).toContain(old.id)
+    })
+
+    it('关闭后不登记', async () => {
+      await settings.save({ registerCredentialOps: false })
+      add('alice@example.com')
+      await run()
+      expect(fake.credentialOps).toEqual([])
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported' })
+    })
+
+    it('登记失败：账号仍导入成功，日志写明原因且不含密码', async () => {
+      const logs: string[] = []
+      runner.on('event', (e: JobEvent) => e.type === 'log' && logs.push(e.message))
+      fake.failCredentialOps = true
+      add('alice@example.com')
+      await run()
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported' })
+      expect(logs.join('\n')).toContain('登记凭证运营失败')
+      expect(logs.join('\n')).not.toContain('pw-alice@example.com')
+    })
+  })
+
   describe('复用已有代理与更新已有账号', () => {
     it('同邮箱已有账号绑定了启用的代理：新工作空间的账号复用它，且不推进轮换游标', async () => {
       await settings.save({ proxyMode: 'rotate', proxyIds: ['1', '2'] })

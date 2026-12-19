@@ -176,6 +176,14 @@ onMounted(load)
       </p>
     </n-card>
 
+    <n-card title="凭证运营">
+      <n-checkbox v-model:checked="settings.registerCredentialOps">导入后把密码与 2FA 密钥登记到 sub2api 的凭证运营</n-checkbox>
+      <p class="muted" style="margin-bottom: 0">
+        登记后，sub2api 加密保存密码与 2FA 密钥，并开启令牌巡检和自动重登。同邮箱的每个工作空间账号各登记一次；
+        已有账号更新凭据时也会登记。sub2api 需要先在「凭证运营」页初始化凭据加密，否则登记失败，只在运行日志里提示，不影响导入。
+      </p>
+    </n-card>
+
     <n-card class="save-bar" size="small" content-style="display:flex;align-items:center;gap:12px">
       <span class="muted">已保存：{{ summary }}</span>
       <n-tag v-if="dirty" type="warning" size="small">有未保存的修改</n-tag>

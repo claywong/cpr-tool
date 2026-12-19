@@ -1,0 +1,715 @@
+import { createHash } from 'node:crypto'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { loadConfig } from '../src/config'
+import { warrantyMinutes, Shop } from '../src/clients/ggboy'
+import { Feishu } from '../src/clients/feishu'
+import { Restock, type Settings } from '../src/services/restock'
+import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
+import { stubAuthSite } from './fake-auth-site'
+import { Sub2apiClient } from '../src/clients/sub2api-client'
+import { JobRunner } from '../src/services/job-runner'
+import { ImportSettingsService } from '../src/services/import-settings'
+import { Repository } from '../src/db/repository'
+import { FieldCrypto } from '../src/db/crypto'
+
+it.each([
+  ['Team 5x 质保1小时智商与炸车', 60],
+  ['10x Team 智商质保30min', 30],
+  ['Team10X 质保下单后半小时不降智', 30],
+  ['5xTeam 质保降智0.5H', 30],
+  ['5x Team 质保购买5分钟智商', 5],
+  ['Team 10x 不质保降智1小时', 0],
+  ['Team 5x 质保2小时炸车 不包降智', 0],
+  ['Team 5x 质保降智，1小时封号', 0],
+  ['Team 5x 质保2小时炸车｜质保5分钟智商', 5],
+  ['Team 15x 质保1小时降智', 0],
+  ['Team 10x 质保首登 30分钟后踢', 0],
+  ['Plus 5x 质保1小时降智', 0],
+] as const)('标题 %s', (title, n) => expect(warrantyMinutes(title)).toBe(n))
+
+const row = {
+  goods_key: 'abc',
+  name: 'Team 5x 质保1小时降智',
+  price: 72,
+  extend: { stock_count: 4, limit_count: 1, query_password_status: 1 },
+}
+it('分页读全店，忽略详情描述，每次重新读取', async () => {
+  const call = vi.fn(async (_: any, init: any) => {
+    const p = JSON.parse(init.body).current
+    return Response.json({
+      code: 1,
+      data: { total: 2, list: [{ ...row, goods_key: 'sku' + p, description: '不保降智', price: 80 - p }] },
+    })
+  })
+  const shop = new Shop(call, 0)
+  expect((await shop.catalog()).map((i) => i.key)).toEqual(['sku2', 'sku1'])
+  await shop.catalog()
+  expect(call).toHaveBeenCalledTimes(4)
+})
+it('飞书私聊使用本地生成的 PNG 与付款链接', async () => {
+  const fetcher = vi.fn(async (url: any, opts: any) => {
+    if (String(url).endsWith('/images')) {
+      const file = opts.body.get('image')
+      expect(file.type).toBe('image/png')
+      expect(file.size).toBeGreaterThan(100)
+      return Response.json({ code: 0, data: { image_key: 'img123' } })
+    }
+    if (String(url).includes('/messages')) {
+      const msg = JSON.parse(opts.body)
+      expect(msg.receive_id).toBe('ou_self')
+      expect(msg.content).toContain('img123')
+      expect(msg.content).toContain('https://wzyp.cn/pay')
+    }
+    return Response.json({ code: 0, tenant_access_token: 'test' })
+  })
+  await new Feishu({ appId: 'a', secret: 's', openId: 'ou_self' }, fetcher).send('订单', 'test', 'https://wzyp.cn/pay')
+  expect(fetcher).toHaveBeenCalledTimes(3)
+})
+
+let fake: FakeSub2api, repo: Repository, client: Sub2apiClient, service: Restock, runner: JobRunner
+const cfg: Settings = {
+  enabled: true,
+  dryRun: false,
+  interval: 60,
+  budget: 300,
+  rules: [{ group: '2', enabled: true, min: 2, target: 3, limit: 1, price: 80, plan: 0 }],
+}
+const product = { key: 'abc', title: row.name, price: 7200, stock: 4, min: 1, minutes: 60, reason: '' }
+const order = { trade: '001', url: 'https://wzyp.cn/pay', amount: 7200 }
+const shop = {
+  catalog: vi.fn(async () => [product]),
+  prepare: vi.fn(async () => ({ channel: 32, channelName: '支付宝', juuid: 'buyer', password: 'p' })),
+  buy: vi.fn(async () => order),
+  delivery: vi.fn(async (): Promise<string[] | null> => null),
+}
+const bot = { ready: true, send: vi.fn(async (..._args: unknown[]) => {}) }
+beforeEach(async () => {
+  vi.clearAllMocks()
+  fake = await startFakeSub2api('KEY')
+  repo = new Repository(':memory:', new FieldCrypto(Buffer.alloc(32, 9)))
+  client = new Sub2apiClient(fake.url, 'KEY', { retries: 0 })
+  runner = new JobRunner(
+    repo,
+    client,
+    stubAuthSite(),
+    { batchSize: 2, batchTimeoutMs: 5000 },
+    new ImportSettingsService(repo, client),
+  )
+  vi.spyOn(client, 'getOps').mockResolvedValue({ enabled: true, account: {}, group: {} })
+  service = new Restock(repo, client, runner, shop, bot, 'me@example.org')
+  service.save(structuredClone(cfg))
+})
+afterEach(async () => {
+  repo.close()
+  await fake.close()
+})
+it('同组不重复下单，逐单重新选品，付款后只导入 Team，检测完成前不算成功', async () => {
+  await Promise.all([service.tick(), service.tick()])
+  expect(shop.buy).toHaveBeenCalledTimes(1)
+  expect(service.view().orders[0].state).toBe('waiting')
+  expect(JSON.stringify(service.view())).not.toContain('buyer')
+  await service.tick()
+  expect(shop.buy).toHaveBeenCalledTimes(1)
+  shop.delivery.mockResolvedValueOnce(['multi@example.org----pw----MFA'])
+  const trigger = vi.spyOn(client, 'queueQuality').mockResolvedValue({ plan: 10, baseline: 1 })
+  vi.spyOn(client, 'qualityResult').mockResolvedValueOnce('pending').mockResolvedValue('pass')
+  await service.tick()
+  await runner.whenIdle()
+  await service.tick()
+  expect(fake.accounts).toHaveLength(1)
+  expect(fake.accounts[0].group_ids).toEqual([2])
+  expect(trigger).toHaveBeenCalledTimes(1)
+  expect(service.view().orders[0].state).toBe('testing')
+  shop.catalog.mockResolvedValueOnce([{ ...product, key: 'new' }])
+  shop.buy.mockResolvedValueOnce({ ...order, trade: '002' })
+  await service.tick()
+  await service.tick()
+  expect(service.view().orders.some((o) => o.state === 'done')).toBe(true)
+  expect(shop.buy).toHaveBeenCalledTimes(2)
+  expect(shop.catalog).toHaveBeenCalledTimes(2)
+  expect(service.view().orders[0].key).toBe('new')
+})
+it('模拟、预算不足和监控关闭都不下单', async () => {
+  for (const extra of [{ dryRun: true }, { budget: 60 }, {}]) {
+    service.save({ ...cfg, ...extra })
+    if (!Object.keys(extra).length) vi.mocked(client.getOps).mockResolvedValue({ enabled: false })
+    await service.tick()
+  }
+  expect(shop.buy).not.toHaveBeenCalled()
+})
+it('创建超时锁住分组，重启后也不重试', async () => {
+  shop.buy.mockRejectedValueOnce(new Error('timeout'))
+  await service.tick()
+  await new Restock(repo, client, runner, shop, bot, 'me@example.org').tick()
+  expect(shop.buy).toHaveBeenCalledTimes(1)
+  expect(service.view().orders[0].state).toBe('review')
+})
+it('下单前关停时放弃创建', async () => {
+  shop.prepare.mockImplementationOnce(async () => {
+    service.save({ ...cfg, enabled: false })
+    return { channel: 4, channelName: '微信', juuid: 'buyer', password: '' }
+  })
+  await service.tick()
+  expect(shop.buy).not.toHaveBeenCalled()
+})
+it('无效配置不能覆盖策略', () => {
+  expect(() => service.save({ ...cfg, rules: [...cfg.rules, ...cfg.rules] })).toThrow()
+  expect(() => service.save({ ...cfg, budget: -10 })).toThrow()
+})
+
+it('已有的历史结果不能用于本次质检，新计划继承指定模板', async () => {
+  const http = vi.fn(async (url: any, init: any) => {
+    if (url.endsWith('/account-quality-plans'))
+      return Response.json([
+        {
+          id: 9,
+          account_id: 3,
+          enabled: true,
+          pelican_config: { quality: { action: 'observe_only' } },
+          cron_expression: '0 * * * *',
+        },
+      ])
+    if (url.endsWith('/scheduled-test-plans')) {
+      expect(JSON.parse(init.body).account_id).toBe(22)
+      return Response.json({ id: 15, account_id: 22 })
+    }
+    if (url.endsWith('/15/run')) return Response.json({ message: 'queued' })
+    if (url.includes('/15/results')) return Response.json([{ id: 101 }])
+    return Response.json({
+      items: [{ id: 101, account_id: 22, plan_id: 15, status: 'success', total_count: 1, result_ids: [101] }],
+    })
+  })
+  const sub = new Sub2apiClient('https://test.local', 'key', { fetchImpl: http })
+  const check = await sub.queueQuality('22', 9)
+  expect(check.plan).toBe(15)
+  expect(await sub.qualityResult('22', check)).toBe('pending')
+})
+
+it('管理 API 默认禁用，验证参数并保存模拟策略', async () => {
+  const { buildApp } = await import('../src/app')
+  const { app } = await buildApp({
+    config: {
+      sub2apiUrl: fake.url,
+      sub2apiAdminKey: 'KEY',
+      toolSecret: Buffer.alloc(32, 1),
+      toolToken: 'access',
+      host: '127.0.0.1',
+      port: 0,
+      authSiteUrl: '',
+      sessionSiteUrl: '',
+      batchSize: 2,
+      batchTimeoutMs: 2000,
+      headless: true,
+      dbPath: ':memory:',
+      publicDir: '/missing',
+    },
+    authSite: stubAuthSite(),
+  })
+  try {
+    const url = '/api/restock',
+      headers = { authorization: 'Bearer access' }
+    expect((await app.inject({ url })).statusCode).toBe(401)
+    expect((await app.inject({ url, headers })).json().data.settings).toMatchObject({ enabled: false, dryRun: true })
+    expect((await app.inject({ url, headers, method: 'PUT', payload: { ...cfg, budget: 0 } })).statusCode).toBe(400)
+    expect(
+      (await app.inject({ url, headers, method: 'PUT', payload: { ...cfg, dryRun: true } })).json().data.settings.enabled,
+    ).toBe(true)
+  } finally {
+    await app.close()
+  }
+})
+
+it('真实协议桩：重查库存，按渠道名回退微信，匹配发货并拒绝异常金额', async () => {
+  let stock = 4
+  let requiresPassword = 1
+  const call = vi.fn(async (url: any, init: any) => {
+    const data = JSON.parse(init.body || '{}')
+    const reply = (v: object) => Response.json({ code: 1, data: v })
+    if (url.endsWith('/goodsList'))
+      return reply({ list: [{ ...row, extend: { ...row.extend, stock_count: stock } }], total: 1 })
+    if (url.endsWith('/goodsInfo'))
+      return reply({
+        ...row,
+        status: 1,
+        extend: { limit_count: 1, query_password_status: requiresPassword },
+        user: { nickname: 'GGBoy' },
+      })
+    if (url.endsWith('/getUserChannel'))
+      return reply([
+        { id: 4, name: '微信' },
+        { id: 32, name: '支付宝', status: 0 },
+      ])
+    if (url.includes('buyerBlackJs')) return new Response("iframe.src='/shopApi/common/buyerBlackIframe'")
+    if (url.includes('buyerBlackIframe')) return new Response("const juuid='buyer'")
+    if (url.endsWith('/Pay/order')) {
+      expect(data.channel_id).toBe(4)
+      expect(data.query_password).toBe('exampleSecret')
+      expect(data.contact).toBe('owner@example.org')
+      expect(init.headers.Visitorid).toBeTruthy()
+      return reply({ trade_no: 't', payurl: 'https://wzyp.cn/pay', total_amount: '72.00' })
+    }
+    if (url.endsWith('/Order/info')) {
+      expect(data.query_password).toBe('exampleSecret')
+      return reply({
+        trade_no: data.trade_no,
+        status: 1,
+        goods: { goods_key: 'abc' },
+        total_amount: 72,
+        quantity: 1,
+        response: { cards: ['data'] },
+      })
+    }
+    throw Error('unexpected path')
+  })
+  const config = loadConfig({
+    sub2api_url: 'test',
+    sub2api_adminkey: 'key',
+    TOOL_SECRET: Buffer.alloc(32).toString('base64'),
+    RESTOCK_CONTACT: 'owner@example.org',
+    RESTOCK_QUERY_PASSWORD: 'exampleSecret',
+  })
+  const live = new Shop(call, 0, config.restock?.queryPassword)
+  const [p] = await live.catalog()
+  const checkout = await live.prepare(p)
+  expect(checkout.password).toBe('exampleSecret')
+  await expect(live.prepare(p, 1, 'ab')).rejects.toThrow('联系方式')
+  const created = await live.buy(p, 1, config.restock!.contact!, checkout)
+  const purchase = { ...created, password: checkout.password, key: p.key, quantity: 1 }
+  expect(await live.delivery(purchase)).toEqual(['data'])
+  await expect(live.delivery({ ...purchase, amount: 7300 })).rejects.toThrow()
+  requiresPassword = 0
+  expect((await live.prepare(p)).password).toBe('')
+  stock = 2
+  await expect(live.prepare(p, 2)).resolves.toMatchObject({ channel: 4 })
+  await expect(live.prepare(p, 3)).rejects.toThrow()
+  stock = 0
+  await expect(live.prepare(p)).rejects.toThrow()
+})
+
+it('过期数据不得触发采购，按分组核对总数，执行质量阈值和暂停规则', async () => {
+  const accounts = [1, 2, 3, 4].map((id) => ({ account_id: id, is_available: id !== 4 }))
+  vi.mocked(client.getOps).mockResolvedValue({
+    enabled: true,
+    account: accounts,
+    group: { 2: { group_id: 2, total_accounts: 4 } },
+  })
+  fake.performance[1] = {
+    statistics_status: 'stale',
+    quality_samples: 2,
+    degradation_percent: 30,
+    config: { enabled: true, degradation: { max: 40 } },
+  }
+  fake.performance[2] = { quality_samples: 2, degradation_percent: 50, config: { enabled: true, degradation: { max: 40 } } }
+  fake.performance[3] = { quality_samples: 2, degradation_percent: 0, paused: true }
+  await service.tick()
+  expect(shop.buy).not.toHaveBeenCalled()
+  fake.performance[1].statistics_status = 'ready'
+  vi.mocked(client.getOps).mockResolvedValueOnce({
+    enabled: true,
+    account: accounts,
+    group: { 2: { group_id: 2, total_accounts: 5 } },
+  })
+  await service.tick()
+  expect(shop.buy).not.toHaveBeenCalled()
+  await service.tick()
+  expect(service.view().decisions['2'].available).toBe(1)
+  expect(shop.buy).toHaveBeenCalledTimes(1)
+})
+it('不同分组各查一次，通知失败重试不重下，金额不一致禁止发送链接', async () => {
+  service.save({ ...cfg, rules: [...cfg.rules, { ...cfg.rules[0], group: '7' }] })
+  shop.buy.mockResolvedValueOnce({ ...order, amount: 8500 })
+  bot.send.mockRejectedValueOnce(Error('offline'))
+  await service.tick()
+  expect(shop.catalog).toHaveBeenCalledTimes(2)
+  expect(service.view().orders.find((o) => o.group === '2')).toMatchObject({ url: '', state: 'review', notified: false })
+  await service.tick()
+  expect(bot.send).toHaveBeenCalledTimes(3)
+  expect(shop.buy).toHaveBeenCalledTimes(2)
+})
+
+it('拆单后达到最低值但未到目标，继续重新选品，达标后停止', async () => {
+  service.save({ ...cfg, rules: [{ ...cfg.rules[0], min: 1, target: 2 }] })
+  shop.delivery.mockResolvedValueOnce(['bizonly@example.org----pw----MFA'])
+  vi.spyOn(client, 'queueQuality').mockResolvedValue({ plan: 10, baseline: 0 })
+  vi.spyOn(client, 'qualityResult').mockResolvedValue('pass')
+  await service.tick()
+  await service.tick()
+  await service.tick()
+  const snapshot = (n: number) => ({
+    enabled: true,
+    account: Array.from({ length: n }, (_, i) => ({ account_id: i + 1, is_available: true })),
+    group: { 2: { group_id: 2, total_accounts: n } },
+  })
+  fake.performance[1] = fake.performance[2] = { quality_samples: 1, degradation_percent: 0 }
+  vi.mocked(client.getOps).mockResolvedValue(snapshot(1))
+  shop.buy.mockResolvedValueOnce({ ...order, trade: '002' })
+  await service.tick()
+  expect(shop.catalog).toHaveBeenCalledTimes(2)
+  expect(shop.buy).toHaveBeenCalledTimes(2)
+  service.close(service.view().orders[0].id)
+  vi.mocked(client.getOps).mockResolvedValue(snapshot(2))
+  await service.tick()
+  expect(shop.buy).toHaveBeenCalledTimes(2)
+})
+it('检测失败告警、锁住分组并隐藏密钥', async () => {
+  shop.delivery.mockResolvedValueOnce(['bizonly@example.org----UNIQUE_PW----UNIQUE_MFA'])
+  vi.spyOn(client, 'queueQuality').mockResolvedValue({ plan: 10, baseline: 0 })
+  vi.spyOn(client, 'qualityResult').mockResolvedValue('fail')
+  for (let i = 0; i < 4; i++) await service.tick()
+  expect(service.view().orders[0].state).toBe('review')
+  expect(shop.buy).toHaveBeenCalledTimes(1)
+  expect(JSON.stringify(bot.send.mock.calls)).toContain('检测失败')
+  expect(JSON.stringify([bot.send.mock.calls, service.view()])).not.toContain('UNIQUE_')
+})
+
+it('新账号质量计划列表不返回模板内容或账号机密', async () => {
+  const sub = new Sub2apiClient('https://test.local', 'KEY', {
+    fetchImpl: async () =>
+      Response.json([
+        { id: 12, enabled: true, account_id: 3, pelican_config: { quality: { judge: 'secret' }, rule_name: '日常质检' } },
+        { id: 13, enabled: false, account_id: 4, pelican_config: { quality: {} } },
+      ]),
+  })
+  expect(await sub.qualitySources()).toEqual([{ id: 12, name: '日常质检', account: 3 }])
+})
+it('缺失监控分组数据时不可把空响应当作零库存', async () => {
+  vi.mocked(client.getOps).mockResolvedValue({ enabled: true, account: {} })
+  await service.tick()
+  expect(shop.buy).not.toHaveBeenCalled()
+})
+
+it('部分导入失败时，仍然触发同批成功账号的质量检测', async () => {
+  service.save({ ...cfg, rules: [{ ...cfg.rules[0], limit: 2 }] })
+  shop.buy.mockResolvedValueOnce({ ...order, amount: 14400 })
+  shop.delivery.mockResolvedValueOnce(['fail@example.org----pw----MFA', 'bizonly@example.org----pw----MFA'])
+  const trigger = vi.spyOn(client, 'queueQuality').mockResolvedValue({ plan: 10, baseline: 0 })
+  vi.spyOn(client, 'qualityResult').mockResolvedValue('pass')
+  await service.tick()
+  await service.tick()
+  await service.tick()
+  expect(trigger).toHaveBeenCalledTimes(1)
+  expect(service.view().orders[0].state).toBe('review')
+})
+it('店铺关闭订单后不再保留付款链接', async () => {
+  const live = new Shop(async () => Response.json({ code: 1, data: { trade_no: 'trade', status: 2 } }))
+  expect(await live.delivery({ trade: 'trade', password: 'p', key: 'abc', quantity: 1, amount: 600 })).toBe('closed')
+})
+
+describe('取货会话', () => {
+  const md5 = (s: string) => createHash('md5').update(s).digest('hex')
+  const reply = (data: unknown, cookie = '') =>
+    new Response(JSON.stringify({ code: 1, msg: 'success', data }), cookie ? { headers: { 'Set-Cookie': cookie } } : {})
+  const order = { trade: 't1', password: 'pw', key: 'abc', quantity: 1, amount: 7200 }
+  function shop(solver: (img: Buffer) => Promise<string>, blocked = false) {
+    const seen: string[] = []
+    const http = vi.fn(async (url: any, init: any) => {
+      const data = init.body ? JSON.parse(init.body) : {}
+      seen.push(String(url).replace('https://wzyp.cn/shopApi/', ''))
+      if (blocked) return new Response('<html>403</html>', { status: 403 })
+      if (url.includes('captchaStart'))
+        return reply(
+          {
+            img_url: 'https://wzyp.cn/shopApi/common/captchaImg.html?key=a',
+            check_url: 'https://wzyp.cn/shopApi/common/captchaCheck.html?key=b',
+            ip: '1.2.3.4',
+          },
+          'sid=s1; path=/',
+        )
+      if (url.includes('captchaImg')) return new Response(Buffer.from('img'))
+      if (url.includes('captchaCheck'))
+        return data.code === 'ab12' && data.sign === md5(md5('ab121.2.3.4') + 'JING')
+          ? reply({ ticket: 'tk' })
+          : Response.json({ code: 0, msg: '验证码错误' })
+      if (url.endsWith('/Order/list')) {
+        expect(data).toMatchObject({ keywords: 'owner@example.org', ticket: 'tk' })
+        return reply({ list: [] })
+      }
+      if (url.endsWith('/Order/info')) {
+        expect(init.headers.Referer).toBe('https://wzyp.cn/order')
+        if (!String(init.headers.Cookie).includes('sid=s1'))
+          return Response.json({ code: 0, msg: '为保护您的卡密安全，请在「订单查询」中输入联系方式' })
+        return reply({
+          trade_no: 't1',
+          status: 1,
+          goods: { goods_key: 'abc' },
+          total_amount: 72,
+          quantity: 1,
+          response: { cards: ['a----b----c'] },
+        })
+      }
+      throw Error('unexpected path')
+    })
+    return { live: new Shop(http as any, 0, 'pw', 'owner@example.org', solver), seen }
+  }
+
+  it('先过验证码并按联系方式查询，再带会话取卡密，验证码错误时重试', async () => {
+    const solver = vi.fn().mockResolvedValueOnce('zzzz').mockResolvedValue('ab12')
+    const { live, seen } = shop(solver)
+    expect(await live.delivery(order)).toEqual(['a----b----c'])
+    expect(solver).toHaveBeenCalledTimes(2)
+    expect(seen.filter((s) => s === 'Order/list').length).toBe(1)
+    // 会话仍有效时不再识别验证码
+    await live.delivery(order)
+    expect(solver).toHaveBeenCalledTimes(2)
+  })
+
+  it('识别连续失败后冷却，不再请求验证码', async () => {
+    const solver = vi.fn().mockResolvedValue('no')
+    const { live, seen } = shop(solver)
+    await expect(live.delivery(order)).rejects.toThrow('验证码识别失败')
+    const calls = seen.length
+    await expect(live.delivery(order)).rejects.toThrow('冷却')
+    expect(seen.length).toBe(calls)
+  })
+
+  it('店铺返回 403 时抛出人工验证错误', async () => {
+    const { live } = shop(vi.fn(), true)
+    await expect(live.delivery(order)).rejects.toThrow('人工验证')
+  })
+})
+
+it('使用已核对的企业邮箱发送私聊，不复用其他应用的 open_id', async () => {
+  const http = vi.fn(async (url: any, init: any) => {
+    if (url.includes('/messages')) {
+      expect(url).toContain('receive_id_type=email')
+      expect(JSON.parse(init.body).receive_id).toBe('owner@example.org')
+    }
+    return Response.json({ code: 0, tenant_access_token: 'test' })
+  })
+  await new Feishu({ appId: 'app', secret: 'test', email: 'owner@example.org' }, http).send('模拟', 'event')
+  expect(http).toHaveBeenCalledTimes(2)
+})
+
+function capacityRule(targetConcurrency: number, excludeDegraded: boolean) {
+  repo.setSetting('import', { concurrencyLimit: 50 })
+  const rule = { ...cfg.rules[0], limit: 4, targetConcurrency, excludeDegraded }
+  service.save({ ...cfg, rules: [rule] })
+  const account = [1, 2, 3, 4].map((account_id) => ({ account_id, is_available: account_id !== 3 }))
+  const group = { 2: { group_id: 2, total_accounts: 4 } }
+  const capacity = account.map(({ account_id }) => ({
+    account_id,
+    group_id: 2,
+    max_capacity: account_id === 1 ? 70 : 50,
+    current_in_use: 40,
+  }))
+  vi.mocked(client.getOps).mockImplementation(async (path) => {
+    if (!path.endsWith('group_id=2')) throw Error('分组过滤缺失')
+    return { enabled: true, account: path.startsWith('concurrency?') ? capacity : account, group }
+  })
+  fake.performance[1] = { quality_samples: 3, degradation_percent: 0 }
+  fake.performance[2] = { quality_samples: 3, degradation_percent: 100 }
+  fake.performance[4] = { quality_samples: 3, degradation_percent: 0, paused: true }
+  return capacity
+}
+it('目标并发按可用账号上限求和，缺口向上取整，同价优先质保长', async () => {
+  capacityRule(171, true)
+  shop.catalog.mockResolvedValueOnce([
+    { ...product, price: 6900, minutes: 5 },
+    { ...product, key: 'short', price: 7000, minutes: 30 },
+    { ...product, key: 'winner', price: 7000 },
+    product,
+  ])
+  shop.buy.mockResolvedValueOnce({ ...order, amount: 21000 })
+  await service.tick()
+  expect(service.view().decisions['2'].available).toBe(70)
+  expect(service.view().orders[0]).toMatchObject({ key: 'winner', quantity: 3 })
+})
+it('允许降智时计入降智账号，但仍排除暂停、不可用账号和重复记录', async () => {
+  capacityRule(120, false)
+  await service.tick()
+  expect(service.view().decisions['2'].available).toBe(120)
+  expect(shop.catalog).not.toHaveBeenCalled()
+})
+it('并发数据缺失不能触发采购，临下单恢复达标也不得采购', async () => {
+  const caps = capacityRule(155, true)
+  caps.pop()
+  await service.tick()
+  expect(shop.buy).not.toHaveBeenCalled()
+  const fresh = capacityRule(155, true)
+  shop.prepare.mockImplementationOnce(async () => {
+    fresh[0].max_capacity = 155
+    return { channel: 32, channelName: '支付宝', juuid: 'test', password: '' }
+  })
+  await service.tick()
+  expect(shop.prepare).toHaveBeenCalledTimes(1)
+  expect(shop.buy).not.toHaveBeenCalled()
+})
+it('单条规则试算只读，既不保存草稿也不下单或通知', async () => {
+  capacityRule(500, true)
+  const draft = { ...cfg.rules[0], targetConcurrency: 171, excludeDegraded: true, limit: 3 }
+  const result = await service.preview(draft, 500)
+  expect(result).toMatchObject({ available: 70, target: 171, quantity: 3, product: { key: product.key } })
+  expect(service.view().settings.rules[0].targetConcurrency).toBe(500)
+  expect(shop.buy).not.toHaveBeenCalled()
+  expect(bot.send).not.toHaveBeenCalled()
+})
+
+it('分组 2：三条明确零样本的可用账号计入并发，并标明未检测的部分', async () => {
+  const rule = { ...cfg.rules[0], targetConcurrency: 80, excludeDegraded: true }
+  service.save({ ...cfg, rules: [rule] })
+  const ids = [352, 436, 437, 438]
+  vi.mocked(client.getOps).mockImplementation(async (path) => ({
+    enabled: true,
+    group: { 2: { group_id: 2, total_accounts: 4 } },
+    account: ids.map((account_id) =>
+      path.startsWith('concurrency?')
+        ? { account_id, group_id: 2, max_capacity: account_id === 352 ? 3 : 50 }
+        : { account_id, is_available: true },
+    ),
+  }))
+  for (const id of ids)
+    fake.performance[id] = { statistics_status: 'ready', paused: false, quality_samples: 0, degradation_percent: null }
+  fake.performance[352] = { statistics_status: 'ready', paused: false, quality_samples: 2, degradation_percent: 0 }
+  const result = await service.preview(rule, 500)
+  expect(result).toMatchObject({ available: 153, quantity: 0 })
+  expect(result.message).toContain('3 个账号无质检样本，计入 150 并发')
+  await service.tick()
+  expect(service.view().decisions['2']).toMatchObject({ available: 153, message: result.message })
+  expect(shop.catalog).not.toHaveBeenCalled()
+  expect(shop.buy).not.toHaveBeenCalled()
+})
+
+it('质量记录缺失、样本数和降智率冲突时仍暂停', async () => {
+  capacityRule(200, true)
+  for (const p of [
+    undefined,
+    { quality_samples: 2, degradation_percent: null, paused: false },
+    { quality_samples: 0, degradation_percent: 50, paused: false },
+    { quality_samples: 0, paused: false },
+  ]) {
+    const perf = new Map<string, Record<string, unknown>>()
+    if (p) perf.set('1', p)
+    perf.set('2', fake.performance[2])
+    perf.set('4', fake.performance[4])
+    vi.spyOn(client, 'getAccountPerformance').mockResolvedValueOnce(perf)
+    await service.tick()
+    expect(service.view().decisions['2'].message).toContain('质量数据不完整')
+  }
+  expect(shop.buy).not.toHaveBeenCalled()
+})
+it('按账号数检查时区分无样本、明确降智和暂停', async () => {
+  capacityRule(200, true)
+  service.save({ ...cfg, dryRun: true })
+  fake.performance[1] = { statistics_status: 'ready', quality_samples: 0, paused: false, degradation_percent: null }
+  await service.tick()
+  expect(service.view().decisions['2'].available).toBe(1)
+  expect(service.view().decisions['2'].message).toContain('1 个账号无质检样本')
+  expect(service.view().decisions['2'].message).toContain('模拟')
+})
+
+it('首次读取时统计缓存正在刷新，本轮重读只统计新快照', async () => {
+  capacityRule(80, true)
+  const read = vi.spyOn(client, 'getAccountPerformance').mockResolvedValueOnce(
+    new Map([
+      ['1', { statistics_status: 'stale', quality_samples: 1, degradation_percent: 100, paused: false }],
+      ['2', { statistics_status: 'pending', quality_samples: 0, degradation_percent: null, paused: false }],
+      ['4', { paused: true }],
+    ]),
+  )
+  fake.performance[2] = { statistics_status: 'ready', quality_samples: 0, degradation_percent: null, paused: false }
+  await service.tick()
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(service.view().decisions['2'].available).toBe(120)
+  expect(shop.buy).not.toHaveBeenCalled()
+})
+
+it('保留店铺拒绝类别，飞书明确标出本地记录，不回显原始消息', async () => {
+  const live = new Shop(async () => Response.json({ code: 0, msg: '联系方式至少6位! pw-example' }), 0)
+  shop.buy.mockImplementationOnce(() =>
+    live.buy(product, 1, 'owner@example.org', {
+      channel: 32,
+      channelName: '支付宝',
+      password: 'pw-example',
+      juuid: 'buyer',
+    }),
+  )
+  await service.tick()
+  const record = service.view().orders[0]
+  expect(record.state).toBe('review')
+  expect(record.message).toContain('联系方式')
+  expect(record.message).toContain('0')
+  expect(bot.send.mock.calls[0][0]).toContain('本地记录')
+  expect(bot.send.mock.calls[0][2]).toBeUndefined()
+  expect(JSON.stringify([record, bot.send.mock.calls])).not.toContain('pw-example')
+})
+it('付款链接无效仍保存店铺订单号，不发送异常网址', async () => {
+  const live = new Shop(
+    async () =>
+      Response.json({ code: 1, data: { trade_no: 'T123', total_amount: 72, payurl: 'https://example.org/invalid' } }),
+    0,
+  )
+  shop.buy.mockImplementationOnce(() =>
+    live.buy(product, 1, 'owner@example.org', { channel: 32, channelName: '支付宝', password: 'p', juuid: 'buyer' }),
+  )
+  await service.tick()
+  expect(service.view().orders[0]).toMatchObject({ state: 'review', trade: 'T123', url: '' })
+  expect(bot.send.mock.calls[0][0]).toContain('店铺订单号 T123')
+  expect(bot.send.mock.calls[0][2]).toBeUndefined()
+})
+
+it.each([
+  [5600, 5740, true],
+  [5600, 5880, true],
+  [5600, 5320, true],
+  [5600, 5881, false],
+  [5600, 5319, false],
+  [5600, 0, false],
+  [1999, 2099, false],
+  [1999, 2098, true],
+] as const)('下单报价 %i 分，实付 %i 分，允许偏差含正负 5%% 边界', async (price, amount, accepted) => {
+  shop.catalog.mockResolvedValueOnce([{ ...product, price }])
+  shop.buy.mockResolvedValueOnce({ ...order, amount })
+  await service.tick()
+  const record = service.view().orders[0]
+  expect(record.state).toBe(accepted ? 'waiting' : 'review')
+  expect(record.url).toBe(accepted ? order.url : '')
+  expect(bot.send.mock.calls[0][2]).toBe(accepted ? order.url : undefined)
+  expect(repo.purchases<{ url: string }>()[0].url).toBe(order.url)
+  if (amount > 0) {
+    expect(record.amount).toBe(amount)
+    expect(service.view().spent).toBe(amount)
+    expect(bot.send.mock.calls[0][0]).toContain('¥' + (amount / 100).toFixed(2))
+    expect(bot.send.mock.calls[0][0]).toContain('¥' + (price / 100).toFixed(2))
+  }
+})
+it('总价误差按整单计算，取货核对店铺返回的应付金额', async () => {
+  service.save({ ...cfg, rules: [{ ...cfg.rules[0], limit: 2 }] })
+  shop.buy.mockResolvedValueOnce({ ...order, amount: 15120 })
+  await service.tick()
+  expect(service.view().orders[0]).toMatchObject({ state: 'waiting', quantity: 2, amount: 15120 })
+  await service.tick()
+  expect(shop.delivery).toHaveBeenCalledWith(expect.objectContaining({ amount: 15120 }))
+})
+it.each([
+  [73, 80, '预算'],
+  [300, 73, '单价'],
+] as const)('允许偏差不能突破预算 %i 或单价 %i', async (budget, price, reason) => {
+  service.save({ ...cfg, budget, rules: [{ ...cfg.rules[0], price }] })
+  shop.buy.mockResolvedValueOnce({ ...order, amount: 7380 })
+  await service.tick()
+  const record = service.view().orders[0]
+  expect(record.state).toBe('review')
+  expect(record.message).toContain(reason)
+  expect(bot.send.mock.calls[0][2]).toBeUndefined()
+})
+
+it('旧版暂停的订单缺失付款链接时保留占用，不触发补单或重发', async () => {
+  const legacy = {
+    id: 'legacy',
+    group: '2',
+    created: Date.now(),
+    state: 'review',
+    notified: true,
+    message: '订单金额与预期不符，暂停付款',
+    trade: 'LDtest',
+    url: '',
+    price: 5600,
+    quantity: 1,
+    amount: 5740,
+  }
+  repo.savePurchase(legacy, true)
+  await service.tick()
+  expect(service.view().orders[0]).toMatchObject({ state: 'review', message: expect.stringContaining('原付款链接未保存') })
+  expect(shop.buy).not.toHaveBeenCalled()
+  expect(bot.send).not.toHaveBeenCalled()
+})

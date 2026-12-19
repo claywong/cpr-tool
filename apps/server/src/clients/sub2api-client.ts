@@ -416,6 +416,20 @@ export class Sub2apiClient {
     return [...new Set(models)]
   }
 
+  /**
+   * 把账号登记到 sub2api「凭证运营」（token-guard-v2）：加密保存登录邮箱、密码与 2FA 密钥，
+   * 并开启巡检与自动重登。账号已登记时是更新。sub2api 未初始化凭据加密时失败。
+   */
+  async enrollCredentialOps(accountId: string, login: { email: string; password: string; mfaSecret: string }): Promise<void> {
+    await this.mustCall('/account-ops/token-guard-v2/accounts', '登记凭证运营', {
+      method: 'POST',
+      body: JSON.stringify({
+        account_id: Number(accountId), login_email: login.email, credential_mode: 'password_totp', proxy_source: 'account',
+        password: login.password, totp_secret: login.mfaSecret, enabled: true, auto_relogin_enabled: true,
+      }),
+    })
+  }
+
   /** 把一批账号的模型白名单整体设为 models（每个模型映射到自身）。其他凭据字段不变。 */
   async setModelMapping(accountIds: string[], models: string[]): Promise<void> {
     if (accountIds.length === 0) return
@@ -465,6 +479,99 @@ export class Sub2apiClient {
     return out
   }
 
+  private async qualityPlans() {
+    const plans = (await this.mustCall('/account-quality-plans', '查询质量计划')) as unknown as {
+      id: number
+      enabled: boolean
+      account_id: number
+      pelican_config?: { quality?: unknown; rule_name?: string }
+      model_id: string
+      cron_expression: string
+      max_results: number
+      auto_recover: boolean
+    }[]
+    if (!Array.isArray(plans)) throw Error('质量计划格式错误')
+    return plans
+  }
+
+  async qualitySources() {
+    return (await this.qualityPlans())
+      .filter((p) => p.enabled && p.pelican_config?.quality)
+      .map((p) => ({ id: p.id, name: p.pelican_config?.rule_name || '质量计划', account: p.account_id }))
+  }
+
+  /** 质量接口使用裸 JSON。新号缺计划时只复制策略明确指定的计划。 */
+  async queueQuality(account: string, template: number) {
+    const plans = await this.qualityPlans()
+    const existing = plans.filter((p) => p.enabled && String(p.account_id) === account)
+    if (existing.length > 1) throw Error('质量计划不唯一')
+    let plan = existing[0]?.id
+    if (!plan) {
+      const source = plans.find((p) => p.enabled && p.id === template)
+      if (!source?.pelican_config?.quality || plans.some((p) => String(p.account_id) === account))
+        throw Error('没有可用质量计划')
+      const { pelican_config, model_id, cron_expression, max_results, auto_recover } = source
+      const created = (await this.mustCall('/scheduled-test-plans', '创建质量计划', {
+        method: 'POST',
+        body: JSON.stringify({
+          account_id: Number(account),
+          enabled: true,
+          pelican_config,
+          model_id,
+          cron_expression,
+          max_results,
+          auto_recover,
+        }),
+      })) as unknown as { id: number; account_id: number }
+      if (String(created.account_id) !== account) throw Error('计划归属异常')
+      plan = created.id
+    }
+    if (!Number.isSafeInteger(plan) || plan <= 0) throw Error('无效计划')
+    const old = (await this.mustCall(
+      '/scheduled-test-plans/' + plan + '/results?limit=1&include_content=false',
+      '查询上次检测',
+    )) as unknown as { id: number }[] | null
+    if (old !== null && !Array.isArray(old)) throw Error('结果格式异常')
+    const baseline = old?.[0]?.id ?? 0
+    const ack = await this.mustCall('/account-quality-plans/' + plan + '/run', '触发检测', { method: 'POST' })
+    if (ack.message !== 'queued') throw Error('检测未入队')
+    return { plan, baseline }
+  }
+
+  async qualityResult(account: string, check: { plan: number; baseline: number }): Promise<'pending' | 'pass' | 'fail'> {
+    let cursor = 0
+    for (let page = 0; page < 10; page++) {
+      const history = (await this.mustCall('/account-quality-results?before_id=' + cursor, '查询质量结果')) as unknown as {
+        items?: {
+          id: number
+          plan_id: number
+          account_id: number
+          status: string
+          result_ids: number[]
+          total_count: number
+          skipped_count: number
+        }[]
+        next_cursor?: number
+      }
+      const row = history.items?.find(
+        (r) => String(r.account_id) === account && r.plan_id === check.plan && r.id > check.baseline,
+      )
+      if (row) {
+        if (
+          !row.total_count ||
+          !row.result_ids?.length ||
+          row.result_ids.some((id) => id <= check.baseline) ||
+          row.result_ids.length < row.total_count + (row.skipped_count ?? 0)
+        )
+          return 'pending'
+        return row.status === 'success' ? 'pass' : row.status === 'failed' ? 'fail' : 'pending'
+      }
+      if (!history.next_cursor || history.next_cursor <= check.baseline) break
+      cursor = history.next_cursor
+    }
+    return 'pending'
+  }
+
   /** 读取一个只读的运维监控接口（GET /ops/<path>），返回 data 字段。失败时抛出异常。 */
   async getOps(path: string): Promise<unknown> {
     const body = await this.mustCall(`/ops/${path}`, '查询 sub2api 监控数据')
@@ -503,15 +610,12 @@ function toAccount(i: Record<string, unknown>): Sub2apiAccount {
     priority: typeof i.priority === 'number' ? i.priority : null,
     concurrency: typeof i.concurrency === 'number' ? i.concurrency : null,
     currentConcurrency: typeof i.current_concurrency === 'number' ? i.current_concurrency : null,
+    usage: toUsage(extra),
     hasRefreshToken: Boolean((i.credentials_status as { has_refresh_token?: boolean } | undefined)?.has_refresh_token),
     addedAt: String(i.created_at ?? ''),
   }
 }
 
-function errMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
-}
-    usage: toUsage(extra),
 function toUsageWindow(extra: Record<string, unknown>, key: '5h' | '7d'): UsageWindow | null {
   const percent = extra[`codex_${key}_used_percent`]
   if (typeof percent !== 'number' || !Number.isFinite(percent)) return null
@@ -527,3 +631,6 @@ function toUsage(extra: Record<string, unknown>): AccountUsage | null {
   return { fiveHour, sevenDay, updatedAt: typeof updated === 'string' && updated ? updated : null }
 }
 
+function errMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}

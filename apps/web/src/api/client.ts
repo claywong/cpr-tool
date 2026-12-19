@@ -90,6 +90,7 @@ export interface ImportSettings {
   proxyMode: ProxyMode
   proxyIds: string[]
   cleanupFree: boolean
+  registerCredentialOps: boolean
   reuseProxy: boolean
 }
 export interface Sub2apiGroup { id: string; name: string; enabled: boolean; platform: string }
@@ -229,7 +230,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   // 没有请求体时不能声明 JSON，否则部分服务端会拒绝空 body
   const headers: Record<string, string> = init.body !== undefined ? { 'content-type': 'application/json' } : {}
   if (getToken()) headers.authorization = `Bearer ${getToken()}`

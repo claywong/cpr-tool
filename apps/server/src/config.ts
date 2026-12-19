@@ -22,6 +22,7 @@ export interface AppConfig {
   headless: boolean
   dbPath: string
   publicDir: string
+  restock?: { appId?: string; secret?: string; openId?: string; email?: string; contact?: string; queryPassword?: string }
 }
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
@@ -59,6 +60,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     batchTimeoutMs: Number(env.BATCH_TIMEOUT_MS ?? 20 * 60 * 1000),
     headless: (env.HEADLESS ?? 'true') !== 'false',
     dbPath: env.DB_PATH?.trim() || resolve(rootDir, 'data/cpr-tool.db'),
+    restock: {
+      queryPassword: env.RESTOCK_QUERY_PASSWORD,
+      appId: env.RESTOCK_FEISHU_APP_ID?.trim(), secret: env.RESTOCK_FEISHU_APP_SECRET?.trim(),
+      email: env.RESTOCK_FEISHU_EMAIL?.trim(), openId: env.RESTOCK_FEISHU_OPEN_ID?.trim(), contact: env.RESTOCK_CONTACT?.trim(),
+    },
     publicDir: resolve(rootDir, 'apps/server/public'),
   }
 }

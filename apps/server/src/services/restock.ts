@@ -1,0 +1,585 @@
+import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { CheckoutError, type Product, type Shop } from '../clients/ggboy'
+import type { Feishu } from '../clients/feishu'
+import type { Sub2apiClient } from '../clients/sub2api-client'
+import type { Repository } from '../db/repository'
+import { parseAccountLines } from '../lib/parse-accounts'
+import { list, obj } from '../lib/raw'
+import type { JobRunner } from './job-runner'
+
+export interface Rule {
+  group: string
+  targetConcurrency?: number | null
+  excludeDegraded?: boolean
+  enabled: boolean
+  min: number
+  target: number
+  limit: number
+  price: number
+  plan: number
+}
+export interface Settings {
+  enabled: boolean
+  dryRun: boolean
+  interval: number
+  budget: number
+  rules: Rule[]
+}
+const defaults: Settings = { enabled: false, dryRun: true, interval: 60, budget: 500, rules: [] }
+type State = 'creating' | 'waiting' | 'paid' | 'importing' | 'testing' | 'review' | 'done' | 'closed'
+interface Purchase {
+  id: string
+  group: string
+  name: string
+  created: number
+  key: string
+  title: string
+  minutes: number
+  quantity: number
+  price: number
+  amount: number
+  channel: string
+  trade: string
+  password: string
+  url: string
+  plan: number
+  state: State
+  message: string
+  notified: boolean
+  local: number[]
+  checks: { account: string; plan: number; baseline: number }[]
+  testingAt?: number
+  remaining?: number
+}
+const active = (o: Purchase) => o.state !== 'done' && o.state !== 'closed'
+// 按整单分数计算，含正负 5% 两个边界，不把不足一分的上限向上舍入。
+function checkAmount(quoted: number, actual: number, unitCap: number, remainingBudget: number) {
+  if (!Number.isSafeInteger(actual) || actual <= 0) return '店铺未返回有效金额'
+  if (Math.abs(actual - quoted) * 100 > quoted * 5) return '订单金额偏差超过 5%'
+  if (actual > unitCap) return '应付金额超过最高单价限制'
+  if (actual > remainingBudget) return '应付金额超过每日预算'
+  return null
+}
+const dayStart = () => Math.floor((Date.now() + 28800000) / 86400000) * 86400000 - 28800000
+const numberIn = (n: number, low: number, high: number) => Number.isSafeInteger(n) && n >= low && n <= high
+const money = (n: number) => typeof n === 'number' && n > 0 && n <= 1e7 && Math.round(n * 100) / 100 === n
+
+function validate(s: Settings) {
+  if (
+    !s ||
+    typeof s.enabled !== 'boolean' ||
+    typeof s.dryRun !== 'boolean' ||
+    !money(s.budget) ||
+    !numberIn(s.interval, 30, 86400) ||
+    !Array.isArray(s.rules) ||
+    s.rules.length > 100 ||
+    new Set(s.rules.map((r) => r.group)).size !== s.rules.length
+  )
+    throw Error('请检查预算、间隔或重复分组')
+  for (const r of s.rules) {
+    if (
+      typeof r.group !== 'string' ||
+      !/^[1-9]\d*$/.test(r.group) ||
+      typeof r.enabled !== 'boolean' ||
+      (r.excludeDegraded !== undefined && typeof r.excludeDegraded !== 'boolean') ||
+      (r.targetConcurrency != null
+        ? !numberIn(r.targetConcurrency, 1, 10000000)
+        : !numberIn(r.min, 1, 10000) || !numberIn(r.target, r.min, 10000)) ||
+      !numberIn(r.limit, 1, 99) ||
+      !money(r.price) ||
+      !numberIn(r.plan, 0, Number.MAX_SAFE_INTEGER)
+    )
+      throw Error('分组、数量、计划或单价无效')
+  }
+}
+
+// Sub2API 用 0 / null 表示统计窗口内没有样本。只有明确的降智证据才扣减容量。
+function noSamples(perf: Record<string, unknown> | undefined) {
+  return perf?.quality_samples === 0 && perf.degradation_percent === null
+}
+
+export function healthy(perf: Record<string, unknown> | undefined) {
+  if (perf?.statistics_status && perf.statistics_status !== 'ready') throw Error('质量数据过期')
+  if (perf?.paused === true) return false
+  if (perf?.paused === false && noSamples(perf)) return true
+  if (
+    perf?.paused !== false ||
+    typeof perf.quality_samples !== 'number' ||
+    !Number.isSafeInteger(perf.quality_samples) ||
+    perf.quality_samples <= 0 ||
+    typeof perf.degradation_percent !== 'number' ||
+    !Number.isFinite(perf.degradation_percent) ||
+    perf.degradation_percent < 0 ||
+    perf.degradation_percent > 100
+  )
+    throw Error('质量数据不完整')
+  const cfg = obj(perf.config),
+    bounds = obj(cfg.degradation)
+  const pct = perf.degradation_percent
+  if (cfg.enabled === true && (typeof bounds.min === 'number' || typeof bounds.max === 'number'))
+    return !((typeof bounds.min === 'number' && pct < bounds.min) || (typeof bounds.max === 'number' && pct > bounds.max))
+  return pct === 0
+}
+
+type ShopPort = Pick<Shop, 'catalog' | 'prepare' | 'buy' | 'delivery'>
+type Bot = Pick<Feishu, 'send' | 'ready'>
+export class Restock {
+  private timer?: NodeJS.Timeout
+  private running?: Promise<void>
+  private stopping = false
+  private next = 0
+  private version = 0
+  private products: Product[] = []
+  private lastScan = 0
+  private decisions: Record<string, { message: string; available?: number; at: number }> = {}
+  constructor(
+    private repo: Repository,
+    private client: Sub2apiClient,
+    private runner: JobRunner,
+    private shop: ShopPort,
+    private bot: Bot,
+    private contact: string,
+  ) {}
+
+  private perAccount() {
+    return this.repo.getSetting<{ concurrencyLimit?: number }>('import')?.concurrencyLimit ?? null
+  }
+
+  private settings() {
+    return this.repo.getSetting<Settings>('restock') ?? defaults
+  }
+  save(s: Settings) {
+    validate(s)
+    if (s.enabled && !s.dryRun && (!this.bot.ready || !this.contact)) throw Error('请先配置飞书和购物联系方式')
+    this.repo.setSetting('restock', s)
+    this.repo.setSetting('restock-splits', {})
+    this.version++
+    this.next = 0
+  }
+  view() {
+    const orders = this.repo.purchases<Purchase>(true)
+    return {
+      settings: this.settings(),
+      perAccount: this.perAccount(),
+      ready: this.bot.ready && !!this.contact,
+      busy: !!this.running,
+      products: this.products,
+      lastScan: this.lastScan,
+      decisions: this.decisions,
+      spent: orders.filter((o) => o.created >= dayStart() || active(o)).reduce((sum, o) => sum + o.amount, 0),
+      orders: orders.map(({ password, checks, local, plan, ...o }) => {
+        const missingLink = o.state === 'review' && o.trade && !o.url && o.message === '订单金额与预期不符，暂停付款'
+        return {
+          ...o,
+          message: missingLink ? '原付款链接未保存，请到店铺核对原单' : o.message,
+          url: o.state === 'waiting' ? o.url : '',
+        }
+      }),
+    }
+  }
+  sources() {
+    return this.client.qualitySources()
+  }
+
+  async scan() {
+    const products = (await this.shop.catalog()).sort(
+      (a, b) => a.price - b.price || b.minutes - a.minutes || b.stock - a.stock || a.key.localeCompare(b.key),
+    )
+    this.products = products.filter((p) => /team/i.test(p.title))
+    this.lastScan = Date.now()
+    return products
+  }
+  close(id: string) {
+    if (this.running) throw Error('检查中，请稍后再试')
+    const o = this.repo.purchases<Purchase>().find((x) => x.id === id)
+    if (!o || !['review', 'waiting'].includes(o.state)) throw Error('订单状态不允许关闭')
+    this.split(o.group, 0)
+    this.change(o, 'closed', '人工核对后解除占用')
+  }
+  // 一次触发可以拆成多笔。只有前一单质检通过才放行下一笔。
+  private split(group: string, remaining: number) {
+    const splits = this.repo.getSetting<Record<string, number>>('restock-splits') ?? {}
+    splits[group] = remaining
+    this.repo.setSetting('restock-splits', splits)
+  }
+
+  private change(o: Purchase, state: State, message: string) {
+    if (state === 'done' || state === 'review') this.split(o.group, state === 'done' ? (o.remaining ?? 0) : 0)
+    o.state = state
+    o.message = message
+    o.notified = false
+    this.repo.savePurchase(o, active(o))
+  }
+  private async notify(o: Purchase) {
+    if (o.notified || !['waiting', 'review', 'done'].includes(o.state)) return
+    const quote = o.price * o.quantity
+    const pricing =
+      quote === o.amount
+        ? '¥' + (o.amount / 100).toFixed(2)
+        : '标价 ¥' +
+          (quote / 100).toFixed(2) +
+          ' · 应付 ¥' +
+          (o.amount / 100).toFixed(2) +
+          '（偏差 ' +
+          (((o.amount - quote) * 100) / quote).toFixed(2) +
+          '%）'
+    const text = [
+      o.name + ' · ' + o.message,
+      o.title,
+      '数量 ' + o.quantity + ' · ' + pricing + ' · ' + o.channel,
+      '标题承诺降智质保 ' + o.minutes + ' 分钟，请核对实际售后条款',
+      o.trade ? '店铺订单号 ' + o.trade : '未取得店铺订单号 · 本地记录 ' + o.id,
+    ].join('\n')
+    try {
+      await this.bot.send(text, o.id + '-' + o.state, o.state === 'waiting' ? o.url : undefined)
+      o.notified = true
+      this.repo.savePurchase(o, active(o))
+    } catch {
+      /* 下次轮询只重发通知，不重复下单 */
+    }
+  }
+
+  start() {
+    if (this.timer) return
+    this.timer = setInterval(() => {
+      void this.tick(false).catch(() => {})
+    }, 15000)
+    this.timer.unref()
+  }
+  async stop() {
+    this.stopping = true
+    clearInterval(this.timer)
+    await this.running
+  }
+  tick(force = true) {
+    if (!this.running)
+      this.running = this.cycle(force).finally(() => {
+        this.running = undefined
+      })
+    return this.running
+  }
+  private async cycle(force: boolean) {
+    const s = this.settings(),
+      revision = this.version
+    const blocked = new Set<string>()
+    for (const o of this.repo.purchases<Purchase>(true)) {
+      if (this.stopping) return
+      if (active(o)) {
+        blocked.add(o.group)
+        try {
+          await this.advance(o)
+        } catch (e) {
+          const manual = e instanceof CheckoutError && e.message.includes('人工验证')
+          if (manual) this.change(o, 'review', '店铺要求人工验证，请到订单查询页核对并取货')
+          else if ((o.state === 'waiting' || o.state === 'paid') && Date.now() - o.created < 900000)
+            o.message = '订单查询异常，稍后重试'
+          else this.change(o, 'review', '需人工核对订单、导入或检测结果，请及时查看售后')
+          this.repo.savePurchase(o, true)
+        }
+      }
+      await this.notify(o)
+    }
+    if (!s.enabled || (!force && Date.now() < this.next)) return
+    this.next = Date.now() + s.interval * 1000
+    for (const r of s.rules) {
+      if (this.stopping || revision !== this.version) return
+      if (!r.enabled) continue
+      const note = (message: string, available?: number) => {
+        this.decisions[r.group] = { message, available, at: Date.now() }
+      }
+      if (blocked.has(r.group)) {
+        note('订单占用，暂停新购')
+        continue
+      }
+      try {
+        const {
+          available,
+          name,
+          target,
+          threshold,
+          product: p,
+          quantity: planned,
+          message,
+        } = await this.evaluate(r, s.budget)
+        if (!p) {
+          if (available >= target) this.split(r.group, 0)
+          note(message, available)
+          continue
+        }
+        if (s.dryRun) {
+          note('模拟 · ' + message, available)
+          continue
+        }
+        if (!this.bot.ready || !this.contact) {
+          note('飞书或联系方式缺失')
+          continue
+        }
+        if (r.plan && !(await this.sources()).some((x) => x.id === r.plan)) {
+          note('指定质量计划不可用', available)
+          continue
+        }
+        const checkout = await this.shop.prepare(p, planned, this.contact)
+        const fresh = await this.inventory(r)
+        const quantity = Math.min(planned, this.missing(r, fresh.available))
+        if (fresh.available >= threshold || quantity < p.min) {
+          note('缺口变化，本轮跳过' + fresh.qualityNote, fresh.available)
+          continue
+        }
+        if (revision !== this.version || this.stopping) return
+        const o: Purchase = {
+          id: randomUUID(),
+          group: r.group,
+          name,
+          created: Date.now(),
+          key: p.key,
+          title: p.title,
+          quantity,
+          remaining: r.targetConcurrency != null ? 0 : Math.min(target - available, target - fresh.available) - quantity,
+          price: p.price,
+          amount: p.price * quantity,
+          minutes: p.minutes,
+          channel: checkout.channelName,
+          trade: '',
+          password: checkout.password,
+          url: '',
+          plan: r.plan,
+          state: 'creating',
+          message: '创建中',
+          notified: false,
+          local: [],
+          checks: [],
+        }
+        this.repo.savePurchase(o, true, { since: dayStart(), budget: Math.round(s.budget * 100) })
+        try {
+          const result = await this.shop.buy(p, quantity, this.contact, checkout)
+          o.trade = result.trade
+          // 此时 SQLite 已预留本单标价。用店铺应付金额替换预留，不能再扣一次。
+          const quoted = o.price * o.quantity
+          const remaining = Math.round(this.settings().budget * 100) - (this.view().spent - quoted)
+          const reason = checkAmount(quoted, result.amount, Math.round(r.price * 100) * o.quantity, remaining)
+          o.url = result.url
+          if (Number.isSafeInteger(result.amount) && result.amount > 0) o.amount = result.amount
+          if (reason) this.change(o, 'review', reason + '，暂停付款')
+          else this.change(o, 'waiting', '等待人工付款')
+        } catch (e) {
+          const reason =
+            e instanceof CheckoutError
+              ? e.message
+              : e instanceof Error && e.name === 'TimeoutError'
+                ? '店铺响应超时'
+                : '下单结果未知'
+          if (e instanceof CheckoutError) o.trade = e.trade
+          this.change(o, 'review', reason + '，请先查单，不得重复支付')
+        }
+        note(o.message + fresh.qualityNote, fresh.available)
+        await this.notify(o)
+      } catch (e) {
+        const message = e instanceof Error ? e.message : ''
+        if (['质量数据过期', '质量数据不完整'].includes(message)) this.next = Math.min(this.next, Date.now() + 15000)
+        note(
+          [
+            '质量数据过期',
+            '质量数据不完整',
+            '并发数据不完整',
+            '监控快照过期',
+            '监控未启用',
+            '分组总数不一致',
+            '分组不可用',
+            '超过预算',
+            '商品库存或价格变化',
+            '商品发生变化',
+            '联系方式不符合商品要求',
+            '无付款渠道',
+            '无付款身份',
+          ].includes(message)
+            ? message + '，本轮暂停'
+            : '监控或店铺查询失败，本轮暂停',
+        )
+      }
+    }
+  }
+
+  private missing(rule: Rule, current: number) {
+    if (rule.targetConcurrency == null) return rule.target - current
+    const per = this.perAccount()
+    return per ? Math.ceil((rule.targetConcurrency - current) / per) : Number(current < rule.targetConcurrency)
+  }
+
+  async preview(rule: Rule, budget: number) {
+    validate({ ...defaults, budget, rules: [rule] })
+    return this.evaluate(rule, budget)
+  }
+
+  private async evaluate(r: Rule, budget: number) {
+    const { available, name, qualityNote } = await this.inventory(r)
+    const capacityMode = r.targetConcurrency != null
+    const target = r.targetConcurrency ?? r.target
+    const split = this.repo.getSetting<Record<string, number>>('restock-splits')?.[r.group] ?? 0
+    const threshold = capacityMode || split > 0 ? target : r.min
+    const base = { available, name, target, threshold, quantity: 0, product: null }
+    if (this.repo.purchases<Purchase>().some((o) => o.group === r.group))
+      return { ...base, message: '原订单占用，暂停新购' + qualityNote }
+    if (available >= threshold) return { ...base, message: '无需补货' + qualityNote }
+    const products = await this.scan()
+    const remaining = Math.round(budget * 100) - this.view().spent
+    const gap = Math.min(capacityMode ? Infinity : split || target, this.missing(r, available))
+    for (const product of products) {
+      const quantity = Math.min(gap, r.limit, product.stock, Math.floor(remaining / product.price))
+      if (product.reason || product.minutes < 30 || product.price > Math.round(r.price * 100) || quantity < product.min)
+        continue
+      return {
+        ...base,
+        product,
+        quantity,
+        message: product.key + ' × ' + quantity + ' · ¥' + ((quantity * product.price) / 100).toFixed(2) + qualityNote,
+      }
+    }
+    return { ...base, message: '没有符合库存、单价和预算的商品' + qualityNote }
+  }
+
+  private async inventory(rule: Rule) {
+    const { group } = rule
+    const found = (await this.client.listGroups()).find((g) => g.id === group && g.enabled)
+    if (!found) throw Error('分组不可用')
+    const raw = obj(await this.client.getOps('account-availability?platform=openai&group_id=' + group))
+    if (
+      raw.enabled !== true ||
+      !raw.group ||
+      typeof raw.group !== 'object' ||
+      !raw.account ||
+      typeof raw.account !== 'object'
+    )
+      throw Error('监控未启用')
+    const rows = list(raw.account)
+    const stats = list(raw.group).find((g) => String(g.group_id) === group)
+    if (raw.timestamp != null && !(Math.abs(Date.now() - Date.parse(String(raw.timestamp))) < 120000))
+      throw Error('监控快照过期')
+    if ((rows.length || stats) && stats?.total_accounts !== rows.length) throw Error('分组总数不一致')
+    if (new Set(rows.map((r) => String(r.account_id))).size !== rows.length) throw Error('监控账号重复')
+    if (
+      rows.length !== Object.keys(raw.account).length ||
+      rows.some((a) => !a.account_id || typeof a.is_available !== 'boolean')
+    )
+      throw Error('监控数据不完整')
+    const ids = rows.filter((a) => a.is_available === true).map((a) => String(a.account_id))
+    let perf = await this.client.getAccountPerformance(ids)
+    // Sub2API 在首次返回 stale/pending 时异步刷新统计。仅重读一次，仍过期则按原规则暂停。
+    if (
+      rule.excludeDegraded !== false &&
+      ids.some((id) => {
+        const status = perf.get(id)?.statistics_status
+        return status === 'pending' || status === 'stale'
+      })
+    ) {
+      await delay(1500)
+      perf = await this.client.getAccountPerformance(ids)
+    }
+    const usable = ids.filter((id) => {
+      const p = perf.get(id)
+      if (rule.excludeDegraded !== false) return healthy(p)
+      if (typeof p?.paused !== 'boolean') throw Error('质量数据不完整')
+      return !p.paused
+    })
+    const unsampled = rule.excludeDegraded === false ? [] : usable.filter((id) => noSamples(perf.get(id)))
+    const sampleNote = unsampled.length ? ' · ' + unsampled.length + ' 个账号无质检样本' : ''
+    if (rule.targetConcurrency == null)
+      return { name: found.name, available: usable.length, qualityNote: sampleNote ? sampleNote + '，已计入' : '' }
+    const load = obj(await this.client.getOps('concurrency?platform=openai&group_id=' + group))
+    const accounts = list(load.account)
+    const byId = new Map(accounts.map((a) => [String(a.account_id), a]))
+    if (
+      load.enabled !== true ||
+      !load.account ||
+      typeof load.account !== 'object' ||
+      byId.size !== rows.length ||
+      accounts.length !== byId.size ||
+      (load.timestamp != null && !(Math.abs(Date.now() - Date.parse(String(load.timestamp))) < 120000)) ||
+      rows.some((row) => {
+        const a = byId.get(String(row.account_id))
+        return (
+          !a ||
+          String(a.group_id) !== group ||
+          typeof a.max_capacity !== 'number' ||
+          !numberIn(a.max_capacity, 0, Number.MAX_SAFE_INTEGER)
+        )
+      })
+    )
+      throw Error('并发数据不完整')
+    const capacity = (members: string[]) => members.reduce((sum, id) => sum + Number(byId.get(id)?.max_capacity), 0)
+    const qualityNote = sampleNote ? sampleNote + '，计入 ' + capacity(unsampled) + ' 并发' : ''
+    return { name: found.name, available: capacity(usable), qualityNote }
+  }
+
+  private async advance(o: Purchase) {
+    if (o.state === 'creating') {
+      this.change(o, 'review', '创建中断，需核对店铺订单')
+      return
+    }
+    if (o.state === 'waiting' || o.state === 'paid') {
+      const cards = await this.shop.delivery(o)
+      if (cards === 'closed') return this.change(o, 'review', '店铺已关闭订单或退款，请核对')
+      if (cards === 'paid' || (cards && this.runner.currentJobId() !== null)) {
+        if (Date.now() - o.created > 1800000) return this.change(o, 'review', '付款后发货或导入等待超时，请核对')
+        this.change(o, 'paid', cards === 'paid' ? '已付款，等待完整发货' : '已付款，等待导入任务空闲')
+        return
+      }
+      if (!cards) {
+        if (Date.now() - o.created > 1800000) this.change(o, 'review', '未确认支付或发货，请核对原订单')
+        return
+      }
+      this.change(o, 'paid', '已付款，核对交付内容')
+      const parsed = parseAccountLines(cards.join('\n'))
+      const emails = parsed.accounts.map((a) => a.email)
+      if (parsed.skipped.length || emails.length !== o.quantity || this.repo.findByEmails(emails).size)
+        return this.change(o, 'review', '交付格式异常或邮箱重复，请核对')
+      for (const email of emails)
+        if ((await this.client.findAccountsByEmail(email)).length)
+          return this.change(o, 'review', 'Sub2API 已有同邮箱账号，未覆盖')
+      if (this.runner.currentJobId() !== null) return
+      const { addedIds } = this.repo.addMany(parsed.accounts, {
+        planType: /10[x倍]|x10/i.test(o.title) ? '10xteam' : '5xteam',
+        priceCents: o.price,
+        expiresAt: null,
+      })
+      if (addedIds.length !== o.quantity) return this.change(o, 'review', '本地账号重复')
+      o.local = addedIds
+      this.change(o, 'importing', '正在导入目标分组')
+      this.runner.start({ ids: addedIds, purchaseGroup: o.group })
+      await this.runner.whenIdle()
+    }
+    if (o.state === 'importing') {
+      if (this.runner.currentJobId() !== null) return
+      const groups = await this.client.listAccountGroups()
+      for (const id of o.local) {
+        const view = this.repo.getView(id),
+          account = view?.sub2apiAccountIds
+        if (view?.status !== 'imported' || !account || !groups.get(account)?.some((g) => g.id === o.group)) continue
+        if (!o.checks.some((c) => c.account === account)) {
+          const check = await this.client.queueQuality(account, o.plan).catch(() => null)
+          if (!check) continue
+          o.checks.push({ ...check, account })
+          this.repo.savePurchase(o, true)
+        }
+      }
+      if (!o.checks.length) return this.change(o, 'review', '导入、分组核对或触发质量计划失败，请检查')
+      o.testingAt = Date.now()
+      this.change(o, 'testing', '等待本次质量检测')
+      return
+    }
+    if (o.state === 'testing') {
+      const failed: string[] = []
+      let pending = false
+      for (const c of o.checks) {
+        const result = await this.client.qualityResult(c.account, c)
+        if (result === 'fail') failed.push(c.account)
+        if (result === 'pending') pending = true
+      }
+      if (failed.length) this.change(o, 'review', '质量检测失败，请核对降智及售后，账号 ID ' + failed.join(','))
+      else if (!pending && o.checks.length < o.quantity)
+        this.change(o, 'review', '仅 ' + o.checks.length + '/' + o.quantity + ' 个通过检测，请核对导入和质量计划')
+      else if (!pending && o.checks.length === o.quantity) this.change(o, 'done', '导入及质量检测通过')
+      else if (Date.now() - (o.testingAt ?? o.created) > 300000) this.change(o, 'review', '质检超时，请及时核对售后')
+    }
+  }
+}
