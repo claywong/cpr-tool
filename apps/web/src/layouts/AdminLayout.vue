@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
 import {
-  NButton, NIcon, NInput, NLayout, NLayoutContent, NLayoutHeader, NLayoutSider, NMenu, NSpace, NTag, NText,
+  NButton, NDrawer, NDrawerContent, NIcon, NInput, NLayout, NLayoutContent, NLayoutHeader, NLayoutSider, NMenu, NSpace, NTag, NText,
   type MenuOption,
 } from 'naive-ui'
-import { MoonOutline, SunnyOutline } from '@vicons/ionicons5'
+import { MenuOutline, MoonOutline, SunnyOutline } from '@vicons/ionicons5'
 import { routes } from '../router'
 import { useThemeMode } from '../lib/theme'
 import { appState, locked, startHealthPolling, stopHealthPolling, submitToken } from '../stores/appState'
@@ -14,6 +14,12 @@ import { autoFollowRunningJob } from '../stores/jobFollower'
 const route = useRoute()
 const { isDark, toggle } = useThemeMode()
 const collapsed = ref(false)
+// 窄屏（手机）：侧边栏改为抽屉，内容区占满宽度
+const phone = window.matchMedia('(max-width: 767px)')
+const narrow = ref(phone.matches)
+const drawer = ref(false)
+const onPhoneChange = (e: MediaQueryListEvent) => { narrow.value = e.matches; drawer.value = false }
+watch(() => route.name, () => { drawer.value = false })
 const tokenInput = ref('')
 
 // 菜单由路由 meta 生成：按 group 分组，保持路由声明顺序
@@ -33,14 +39,26 @@ const menuOptions = computed<MenuOption[]>(() => {
 
 const sub2api = computed(() => appState.health?.sub2api)
 
-onMounted(() => startHealthPolling())
-onBeforeUnmount(stopHealthPolling)
+onMounted(() => {
+  startHealthPolling()
+  phone.addEventListener('change', onPhoneChange)
+})
+onBeforeUnmount(() => {
+  stopHealthPolling()
+  phone.removeEventListener('change', onPhoneChange)
+})
 autoFollowRunningJob()
 </script>
 
 <template>
-  <n-layout has-sider style="height: 100vh">
+  <n-layout :has-sider="!narrow" class="shell">
+    <n-drawer v-if="narrow" v-model:show="drawer" placement="left" :width="240">
+      <n-drawer-content title="cpr-tool" body-content-style="padding: 0" :native-scrollbar="false">
+        <n-menu :value="(route.name as string)" :options="menuOptions" />
+      </n-drawer-content>
+    </n-drawer>
     <n-layout-sider
+      v-else
       bordered collapse-mode="width" :collapsed-width="64" :width="208" show-trigger="bar"
       :collapsed="collapsed" :native-scrollbar="false" @update:collapsed="collapsed = $event"
     >
@@ -50,14 +68,17 @@ autoFollowRunningJob()
 
     <n-layout>
       <n-layout-header bordered class="header">
-        <n-text strong style="font-size: 16px">{{ route.meta.title }}</n-text>
+        <n-button v-if="narrow" quaternary circle size="small" title="菜单" style="margin-right: 8px" @click="drawer = true">
+          <template #icon><n-icon><menu-outline /></n-icon></template>
+        </n-button>
+        <n-text strong style="font-size: 16px; white-space: nowrap">{{ route.meta.title }}</n-text>
         <span style="flex: 1" />
-        <n-space align="center" :size="12">
+        <n-space align="center" :size="narrow ? 6 : 12" :wrap="false">
           <router-link v-if="locked" :to="{ name: 'jobs' }" style="text-decoration: none">
             <n-tag type="info" round size="small">任务 #{{ appState.health?.runningJobId }} 运行中</n-tag>
           </router-link>
           <n-tag v-if="sub2api" :type="sub2api.ok ? 'success' : 'error'" round size="small" :bordered="false">
-            sub2api：{{ sub2api.ok ? '已连接' : sub2api.message }}
+            {{ narrow ? 'sub2api' : 'sub2api：' }}{{ narrow ? '' : sub2api.ok ? '已连接' : sub2api.message }}
           </n-tag>
           <n-button quaternary circle size="small" :title="isDark ? '切换为浅色' : '切换为深色'" @click="toggle">
             <template #icon><n-icon><component :is="isDark ? SunnyOutline : MoonOutline" /></n-icon></template>
@@ -65,7 +86,7 @@ autoFollowRunningJob()
         </n-space>
       </n-layout-header>
 
-      <n-layout-content class="content" :native-scrollbar="false" content-style="padding: 20px">
+      <n-layout-content class="content" :native-scrollbar="false" :content-style="narrow ? 'padding: 12px' : 'padding: 20px'">
         <div v-if="appState.needToken" class="page" style="max-width: 420px; margin-top: 80px">
           <n-text strong>需要访问令牌</n-text>
           <n-input v-model:value="tokenInput" type="password" show-password-on="click" placeholder="TOOL_TOKEN" @keyup.enter="submitToken(tokenInput)" />
@@ -81,6 +102,10 @@ autoFollowRunningJob()
 
 <style scoped>
 .brand { height: 56px; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 18px; letter-spacing: .5px; }
+.shell { height: 100vh; height: 100dvh; }
 .header { height: 56px; display: flex; align-items: center; padding: 0 20px; }
-.content { height: calc(100vh - 57px); }
+.content { height: calc(100vh - 57px); height: calc(100dvh - 57px); }
+@media (max-width: 767px) {
+  .header { padding: 0 12px; }
+}
 </style>

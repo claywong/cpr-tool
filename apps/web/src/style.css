@@ -6,8 +6,12 @@ div.n-data-table {
 /* 布局之外的少量全局样式；颜色、间距由 Naive UI 主题提供 */
 html, body, #app { height: 100%; margin: 0; }
 body { font-family: system-ui, -apple-system, 'PingFang SC', sans-serif; }
-.page { max-width: 1400px; margin: 0 auto; display: grid; gap: 16px; }
+.page { max-width: 1400px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .muted { opacity: .65; font-size: 12px; }
 .mono { font-family: ui-monospace, monospace; font-size: 12px; }
 .err-text { color: var(--cpr-error, #d03050); font-size: 12px; }
 .page label { display: inline-flex; align-items: center; gap: 8px; }
+/* 手机窄屏：操作列不再固定在右侧，避免挤占邮箱等关键列 */
+@media (max-width: 767px) {
+  .n-data-table .n-data-table-th--fixed-right, .n-data-table .n-data-table-td--fixed-right { position: static !important; }
+}

@@ -75,4 +75,12 @@ export function registerRestockApi(app: FastifyInstance, service: Restock, logs?
       return reply.code(409).send({ code: 40901, message: '检查中或订单状态不允许关闭', data: null })
     }
   })
+  app.post<{ Params: { id: string } }>('/api/restock/orders/:id/resume', async (req, reply) => {
+    try {
+      service.resume(req.params.id)
+      return view()
+    } catch {
+      return reply.code(409).send({ code: 40902, message: '检查中或订单状态不允许恢复自动取货', data: null })
+    }
+  })
 }

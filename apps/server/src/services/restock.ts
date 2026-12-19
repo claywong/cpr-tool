@@ -293,6 +293,29 @@ export class Restock {
     this.split(o.group, 0)
     this.change(o, 'closed', '人工核对后解除占用')
   }
+  /**
+   * 恢复自动处理。适用两种人工核对订单：
+   * - 因店铺要求人工验证而中断取货：回到等待付款，重新计时 30 分钟，不重复发飞书通知。
+   * - 账号已取回，但导入、分组核对或触发质量计划失败：回到导入核对，账号已在目标分组时继续质检。
+   */
+  resume(id: string) {
+    if (this.running) throw Error('检查中，请稍后再试')
+    const o = this.repo.purchases<Purchase>().find((x) => x.id === id)
+    if (o?.state === 'review' && o.local?.length && o.message.includes('导入、分组核对')) {
+      this.change(o, 'importing', '已恢复，重新核对导入和分组')
+      o.notified = true
+      this.repo.savePurchase(o, true)
+      this.next = 0
+      return
+    }
+    if (!o || o.state !== 'review' || !o.trade || o.local?.length || !o.message.includes('人工验证'))
+      throw Error('订单状态不允许恢复')
+    o.created = Date.now()
+    this.change(o, 'waiting', '已恢复自动取货，等待店铺确认付款')
+    o.notified = true
+    this.repo.savePurchase(o, true)
+    this.next = 0
+  }
   // 一次触发可以拆成多笔。只有前一单质检通过才放行下一笔。
   private split(group: string, remaining: number) {
     const splits = this.repo.getSetting<Record<string, number>>('restock-splits') ?? {}
@@ -375,11 +398,12 @@ export class Restock {
           await this.advance(o)
         } catch (e) {
           this.log.warn({ order: o.id, trade: o.trade, state: o.state, error: errText(e) }, '订单推进失败')
+          // 店铺 403 多半是临时限流。付款前后 15 分钟内保持原状态，等待自动重试，不得立刻占用人工核对。
           const manual = e instanceof CheckoutError && e.message.includes('人工验证')
-          if (manual) this.change(o, 'review', '店铺要求人工验证，请到订单查询页核对并取货')
-          else if ((o.state === 'waiting' || o.state === 'paid') && Date.now() - o.created < 900000)
-            o.message = '订单查询异常，稍后重试'
-          else this.change(o, 'review', '需人工核对订单、导入或检测结果，请及时查看售后')
+          if ((o.state === 'waiting' || o.state === 'paid') && Date.now() - o.created < 900000)
+            o.message = manual ? '店铺暂时拒绝查询，稍后自动重试' : '订单查询异常，稍后重试'
+          else
+            this.change(o, 'review', manual ? '店铺要求人工验证，请到订单查询页核对并取货' : '需人工核对订单、导入或检测结果，请及时查看售后')
           this.repo.savePurchase(o, true)
         }
       }

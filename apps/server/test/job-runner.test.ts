@@ -104,6 +104,74 @@ describe('JobRunner', () => {
       expect(fake.accounts).toHaveLength(1)
     })
 
+    const flaky = (message: string, failures = 1) => {
+      const real = stubAuthSite(authCalls)
+      let left = failures
+      return {
+        authorizeBatch: async (accounts, opts) =>
+          left-- > 0
+            ? accounts.map((a) => ({ email: a.email, status: 'failed' as const, errorMessage: message }))
+            : real.authorizeBatch(accounts, opts),
+      } as AuthSiteClient
+    }
+    const retrying = (auth: AuthSiteClient) =>
+      new JobRunner(repo, client, auth, { batchSize: 2, batchTimeoutMs: 30_000, retryDelayMs: 0 }, settings)
+
+    it('授权遇到临时性失败：同一任务内自动重试一次，成功则导入', async () => {
+      add('alice@example.com')
+      runner = retrying(flaky('授权超时或站点没有返回该账号的结果'))
+      await run()
+      expect(authCalls).toHaveLength(1) // 第一次失败，第二次才进入真实桩
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported', attempts: 2 })
+    })
+
+    it('临时性失败重试一次后仍失败：保留失败状态，不无限重试', async () => {
+      add('alice@example.com')
+      runner = retrying(flaky('授权超时或站点没有返回该账号的结果', 5))
+      await run()
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'auth_failed', attempts: 2 })
+    })
+
+    it('需要邮箱验证码：重新授权重试一次', async () => {
+      add('alice@example.com')
+      runner = retrying(flaky('该账号需要邮箱验证码，无法自动完成'))
+      await run()
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported', attempts: 2 })
+    })
+
+    it('只有 free 空间：重新授权重试一次，仍是 free 则保持 free_only', async () => {
+      await settings.save({ cleanupFree: true })
+      add('free-alice@example.com')
+      runner = retrying(stubAuthSite(authCalls))
+      await run()
+      expect(authCalls).toHaveLength(2)
+      expect(statusOf('free-alice@example.com')).toMatchObject({ status: 'free_only', attempts: 2 })
+    })
+
+    it('采购账号工作空间不唯一：清掉暂存结果重新授权，第二次唯一则导入', async () => {
+      add('multi-carol@example.com')
+      const real = stubAuthSite(authCalls)
+      let first = true
+      runner = retrying({
+        authorizeBatch: async (accounts, opts) => {
+          const rs = await real.authorizeBatch(accounts, opts)
+          if (!first) return rs
+          first = false
+          return rs.map((r) => ({ ...r, accounts: r.accounts?.map((a) => ({ ...a, credentials: { ...a.credentials, plan_type: 'team' } })) }))
+        },
+      } as AuthSiteClient)
+      await run({ purchaseGroup: '2' })
+      expect(authCalls).toHaveLength(2)
+      expect(statusOf('multi-carol@example.com')).toMatchObject({ status: 'imported', attempts: 2 })
+    })
+
+    it('账号被拒绝等不在重试范围的失败（密码错误）只尝试一次', async () => {
+      add('alice@example.com')
+      runner = retrying(flaky('密码错误', 5))
+      await run()
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'auth_failed', attempts: 1 })
+    })
+
     it('部分账号被拒绝（account_failed > 0）：import_failed 并带原因', async () => {
       add('alice@example.com')
       fake.nextImport = 'partial'

@@ -179,12 +179,12 @@ export class Sub2apiClient {
 
   /** 成功：HTTP 2xx 且 code 为 0 或缺省。 */
   private static ok(r: { status: number; body: Envelope }): boolean {
-    return r.status >= 200 && r.status < 300 && (r.body.code === undefined || r.body.code === 0)
+    return r.status >= 200 && r.status < 300 && (r.body?.code === undefined || r.body.code === 0)
   }
 
   private async mustCall(path: string, what: string, init: RequestInit = {}): Promise<Envelope> {
     const r = await this.call(path, init)
-    if (!Sub2apiClient.ok(r)) throw new Error(`${what}失败：HTTP ${r.status} ${scrub(r.body.message ?? '')}`)
+    if (!Sub2apiClient.ok(r)) throw new Error(`${what}失败：HTTP ${r.status} ${scrub(r.body?.message ?? '')}`)
     return r.body
   }
 

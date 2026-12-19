@@ -348,6 +348,10 @@ export class Repository {
     this.db.prepare('UPDATE accounts SET rt_enc=?, updated_at=? WHERE id=?').run(this.crypto.encrypt(rt), now(), id)
   }
 
+  clearRt(id: number): void {
+    this.db.prepare('UPDATE accounts SET rt_enc=NULL, updated_at=? WHERE id=?').run(now(), id)
+  }
+
   /** 导入成功：状态置 imported，并清除暂存的授权结果（含令牌）密文。 */
   markImported(id: number, sub2apiAccountIds: string[]): void {
     this.db

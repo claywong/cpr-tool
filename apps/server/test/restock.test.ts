@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadConfig } from '../src/config'
 import { LogBuffer } from '../src/lib/log'
-import { defaultShops, parseShopUrl, warrantyMinutes, Shop } from '../src/clients/ldxp-shop'
+import { CheckoutError, defaultShops, parseShopUrl, warrantyMinutes, Shop } from '../src/clients/ldxp-shop'
 import { Feishu } from '../src/clients/feishu'
 import { Restock, withPicks, type Settings } from '../src/services/restock'
 import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
@@ -185,6 +185,18 @@ it('已有的历史结果不能用于本次质检，新计划继承指定模板'
   const check = await sub.queueQuality('22', 9)
   expect(check.plan).toBe(15)
   expect(await sub.qualityResult('22', check)).toBe('pending')
+})
+
+it('账号已有质量计划但从未有检测结果（结果接口返回 null）时，仍可触发检测', async () => {
+  const http = vi.fn(async (url: any) => {
+    if (url.endsWith('/account-quality-plans')) return Response.json([{ id: 9, account_id: 22, enabled: true }])
+    if (url.endsWith('/scheduled-test-plans')) return Response.json([{ id: 9, account_id: 22, enabled: true }])
+    if (url.includes('/9/results')) return new Response('null', { headers: { 'Content-Type': 'application/json' } })
+    if (url.endsWith('/9/run')) return Response.json({ message: 'queued' })
+    throw Error('unexpected ' + url)
+  })
+  const sub = new Sub2apiClient('https://test.local', 'key', { fetchImpl: http })
+  await expect(sub.queueQuality('22', 0)).resolves.toEqual({ plan: 9, baseline: 0 })
 })
 
 it('管理 API 默认禁用，验证参数并保存模拟策略', async () => {
@@ -464,9 +476,12 @@ describe('取货会话', () => {
     expect(seen.length).toBe(calls)
   })
 
-  it('店铺返回 403 时抛出人工验证错误', async () => {
-    const { live } = shop(vi.fn(), true)
+  it('店铺返回 403 时抛出人工验证错误，并暂停再次请求验证码', async () => {
+    const { live, seen } = shop(vi.fn(), true)
     await expect(live.delivery(order)).rejects.toThrow('人工验证')
+    expect(seen).toEqual(['Common/captchaStart'])
+    await expect(live.delivery(order)).rejects.toThrow('冷却')
+    expect(seen).toHaveLength(1)
   })
 })
 
@@ -533,6 +548,42 @@ describe('多店铺优先级', () => {
     await service.tick()
     expect(shop.buy).toHaveBeenLastCalledWith(expect.objectContaining({ shop: 'TomAI' }), 1, 'me@example.org', expect.anything())
   })
+})
+
+it('店铺 403 时，新订单保持等待付款并自动重试，不立刻转人工核对', async () => {
+  await service.tick()
+  expect(service.view().orders[0].state).toBe('waiting')
+  shop.delivery.mockRejectedValueOnce(new CheckoutError('店铺要求人工验证（HTTP 403）'))
+  await service.tick()
+  expect(service.view().orders[0]).toMatchObject({ state: 'waiting', message: '店铺暂时拒绝查询，稍后自动重试' })
+  const old = repo.purchases<any>(true)[0]
+  repo.savePurchase({ ...old, created: Date.now() - 1000000 }, false)
+  shop.delivery.mockRejectedValueOnce(new CheckoutError('店铺要求人工验证（HTTP 403）'))
+  await service.tick()
+  expect(service.view().orders[0].state).toBe('review')
+})
+
+it('因店铺 403 转人工核对的订单可以恢复自动取货，其他人工核对订单不可恢复', async () => {
+  await service.tick()
+  const id = service.view().orders[0].id
+  const stored = () => repo.purchases<any>(true)[0]
+  repo.savePurchase({ ...stored(), state: 'review', message: '店铺要求人工验证，请到订单查询页核对并取货', created: 1 }, true)
+  service.resume(id)
+  expect(service.view().orders[0]).toMatchObject({ state: 'waiting', notified: true })
+  expect(stored().created).toBeGreaterThan(1)
+  repo.savePurchase({ ...stored(), state: 'review', message: '订单金额与预期不符，暂停付款' }, true)
+  expect(() => service.resume(id)).toThrow('不允许恢复')
+})
+
+it('账号已取回但导入核对失败的订单可以恢复核对，不重复通知', async () => {
+  await service.tick()
+  const id = service.view().orders[0].id
+  const stored = () => repo.purchases<any>(true)[0]
+  repo.savePurchase({ ...stored(), state: 'review', message: '导入、分组核对或触发质量计划失败，请检查', local: [] }, true)
+  expect(() => service.resume(id)).toThrow('不允许恢复')
+  repo.savePurchase({ ...stored(), local: [7] }, true)
+  service.resume(id)
+  expect(service.view().orders[0]).toMatchObject({ state: 'importing', notified: true })
 })
 
 describe('人工选定商品', () => {

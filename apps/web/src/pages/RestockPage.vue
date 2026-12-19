@@ -296,7 +296,7 @@ async function act(path: string, save = false) {
   try {
     info.value = await request<Status>('/api/restock' + path, save ? { method: 'PUT', body: data } : { method: 'POST' })
     if (save) draft.value = JSON.parse(JSON.stringify(info.value.settings))
-    notify.success(save ? '策略已保存' : path === '/scan' ? '店铺扫描完成' : '操作完成')
+    notify.success(save ? '策略已保存' : path === '/scan' ? '店铺扫描完成' : path.endsWith('/resume') ? '已恢复自动取货' : '操作完成')
   } catch (e) {
     notify.error((e as Error).message)
   } finally {
@@ -543,6 +543,13 @@ onBeforeUnmount(() => window.clearInterval(timer))
                   >
                   <n-button v-if="o.url" tag="a" type="primary" :href="o.url" target="_blank" rel="noreferrer"
                     >核对并付款</n-button
+                  >
+                  <n-button
+                    v-if="o.state === 'review' && o.trade && /人工验证|导入、分组核对/.test(o.message)"
+                    type="primary"
+                    :disabled="busy || info.busy"
+                    @click="act('/orders/' + o.id + '/resume')"
+                    >{{ o.message.includes('人工验证') ? '已付款，恢复自动取货' : '重新核对导入并质检' }}</n-button
                   >
                   <n-button
                     v-if="['waiting', 'review'].includes(o.state)"

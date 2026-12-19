@@ -28,7 +28,23 @@ export type JobEvent =
 export interface RunnerConfig {
   batchSize: number
   batchTimeoutMs: number
+  /** 临时性失败的自动重试次数，默认 1。 */
+  retries?: number
+  /** 重试前的等待时间，默认 30 秒。 */
+  retryDelayMs?: number
 }
+
+/**
+ * 自动重试的失败：
+ * - 临时性失败：授权超时、转换站或网络故障、验证码求解超时、sub2api 查询超时。
+ * - 账号自身问题：需要邮箱验证码、只有 free 空间、工作空间不唯一。授权结果可能不稳定，重试时重新授权一次。
+ * 邮箱重复、结果未知（import_unknown）不重试，重试可能重复建号。
+ */
+const TRANSIENT = /超时|没有返回|net::ERR|ERR_|连接|访问失败|代理连通性|Turnstile|辅助验证|未能读取有效账号会话|无法查询 sub2api|fetch failed|ECONN|ETIMEDOUT|HTTP 5\d\d/i
+const REAUTH = /需要邮箱验证码|需要手机验证|没有唯一的 Team/
+export const isRetryable = (status: string, error: string | null) =>
+  status === 'free_only' ||
+  ((status === 'auth_failed' || status === 'import_failed') && (TRANSIENT.test(error ?? '') || REAUTH.test(error ?? '')))
 
 export class JobAlreadyRunningError extends Error {}
 export class NothingToRunError extends Error {}
@@ -78,25 +94,20 @@ export class JobRunner extends EventEmitter {
 
   private async run(jobId: number, ids: number[], opts: JobOptions): Promise<void> {
     try {
-      const importOnly: AccountSecrets[] = []
-      const needAuth: AccountSecrets[] = []
-      for (const id of ids) {
-        const s = this.repo.getSecrets(id)
-        if (!s) continue
-        // sub2api 里已有该邮箱且全部状态正常：不授权、不覆盖，只记录本地
-        if (await this.skipIfHealthy(jobId, s)) continue
-        // 已暂存授权结果的账号只重试导入，不重复授权
-        if (s.rt && ['authorized', 'import_failed', 'import_unknown'].includes(s.status)) importOnly.push(s)
-        else needAuth.push(s)
-      }
-      this.log(jobId, `共 ${ids.length} 个账号：仅导入 ${importOnly.length}，需授权 ${needAuth.length}`)
-
-      for (const s of importOnly) {
+      await this.pass(jobId, ids, opts)
+      const retries = this.cfg.retries ?? 1
+      for (let n = 1; n <= retries && !this.stopRequested; n++) {
+        const again = ids.filter((id) => {
+          const v = this.repo.getView(id)
+          return !!v && isRetryable(v.status, v.error)
+        })
+        if (!again.length) break
+        // 已暂存的授权结果有问题（工作空间不唯一）时，清掉暂存结果，让重试重新授权而不是只重试导入。
+        for (const id of again) if (/没有唯一的 Team/.test(this.repo.getView(id)?.error ?? '')) this.repo.clearRt(id)
+        this.log(jobId, `${again.length} 个账号导入失败，等待后自动重试（第 ${n}/${retries} 次）`)
+        await this.wait(this.cfg.retryDelayMs ?? 30000)
         if (this.stopRequested) break
-        await this.importOne(jobId, s, s.rt as string, opts.purchaseGroup)
-      }
-      for (let i = 0; i < needAuth.length && !this.stopRequested; i += this.cfg.batchSize) {
-        await this.authAndImport(jobId, needAuth.slice(i, i + this.cfg.batchSize), opts.purchaseGroup)
+        await this.pass(jobId, again, opts)
       }
     } catch (e) {
       this.log(jobId, `任务异常：${scrub(e instanceof Error ? e.message : String(e))}`)
@@ -104,6 +115,35 @@ export class JobRunner extends EventEmitter {
       const status = this.stopRequested ? 'stopped' : 'finished'
       this.repo.finishJob(jobId, status)
       this.emit('event', { type: 'done', jobId, status } satisfies JobEvent)
+    }
+  }
+
+  /** 按秒分段等待，停止任务时可以提前结束。 */
+  private async wait(ms: number): Promise<void> {
+    for (let left = ms; left > 0 && !this.stopRequested; left -= 1000)
+      await new Promise((r) => setTimeout(r, Math.min(1000, left)))
+  }
+
+  private async pass(jobId: number, ids: number[], opts: JobOptions): Promise<void> {
+    const importOnly: AccountSecrets[] = []
+    const needAuth: AccountSecrets[] = []
+    for (const id of ids) {
+      const s = this.repo.getSecrets(id)
+      if (!s) continue
+      // sub2api 里已有该邮箱且全部状态正常：不授权、不覆盖，只记录本地
+      if (await this.skipIfHealthy(jobId, s)) continue
+      // 已暂存授权结果的账号只重试导入，不重复授权
+      if (s.rt && ['authorized', 'import_failed', 'import_unknown'].includes(s.status)) importOnly.push(s)
+      else needAuth.push(s)
+    }
+    this.log(jobId, `共 ${ids.length} 个账号：仅导入 ${importOnly.length}，需授权 ${needAuth.length}`)
+
+    for (const s of importOnly) {
+      if (this.stopRequested) break
+      await this.importOne(jobId, s, s.rt as string, opts.purchaseGroup)
+    }
+    for (let i = 0; i < needAuth.length && !this.stopRequested; i += this.cfg.batchSize) {
+      await this.authAndImport(jobId, needAuth.slice(i, i + this.cfg.batchSize), opts.purchaseGroup)
     }
   }
 

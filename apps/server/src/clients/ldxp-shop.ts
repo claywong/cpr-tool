@@ -166,6 +166,8 @@ export const recognize: Solver = async (image) => {
   return String(await (await ocr).classification(image)).replace(/\s/g, '')
 }
 
+/** 店铺返回 403 后，暂停建立会话的时间。 */
+const sessionBlocked = 600000
 const sessionTtl = 900000 // PHPSESSID 约 24 分钟，提前续期
 const sessionCooldown = 300000 // 识别失败后冷却，避免触发店铺风控
 const orderPage = origin + '/order'
@@ -230,6 +232,19 @@ export class Shop {
     if (!this.contact || Date.now() - this.verifiedAt < sessionTtl) return
     if (Date.now() < this.retryAt) throw new CheckoutError('店铺会话验证冷却中，稍后重试')
     this.log.info({}, '开始建立店铺查询会话（验证码 + 联系方式查询）')
+    try {
+      await this.verify()
+    } catch (e) {
+      // 店铺返回 403 时暂停建立会话，避免继续请求验证码接口加重限流。
+      if (String((e as Error)?.message).includes('人工验证')) {
+        this.retryAt = Date.now() + sessionBlocked
+        this.log.warn({ cooldownSeconds: sessionBlocked / 1000 }, '店铺拒绝验证码接口（HTTP 403），暂停建立会话')
+      }
+      throw e
+    }
+  }
+
+  private async verify() {
     for (let i = 0; i < 3; i++) {
       const c = await this.request('/shopApi/Common/captchaStart', { code: '' }, orderPage)
       const image = Buffer.from(await (await this.send(c.img_url, undefined, orderPage)).arrayBuffer())
