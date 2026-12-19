@@ -1,8 +1,23 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
+import { errText, noopLog, type Log } from '../lib/log'
 
 const origin = 'https://wzyp.cn'
 const shopUrl = (token: string) => origin + '/shop/' + token
+
+/** 只接受 https://wzyp.cn/shop/<店铺>，避免请求任意地址。 */
+export function parseShopUrl(raw: string): string {
+  let url: URL
+  try {
+    const text = String(raw).trim()
+    url = new URL(/^[a-z]+:\/\//i.test(text) ? text : 'https://' + text)
+  } catch {
+    throw Error('店铺地址格式错误')
+  }
+  const token = /^\/shop\/([\w-]{3,80})\/?$/.exec(url.pathname)?.[1]
+  if (url.origin !== origin || url.username || url.password || !token) throw Error('只支持 https://wzyp.cn/shop/<店铺> 格式的地址')
+  return token
+}
 
 /** 下单店铺，数组顺序即优先级。nickname 用于核对商品确实属于该店铺。 */
 export interface ShopInfo {
@@ -16,6 +31,7 @@ export const defaultShops: ShopInfo[] = [
 
 export interface Product {
   shop: string // 店铺 token
+  nickname: string // 店铺昵称，下单前用来核对商品属于该店铺
   priority: number // 店铺优先级，越小越优先
   page?: number
   key: string
@@ -71,7 +87,7 @@ function cents(raw: unknown) {
   return Math.round(Number(raw) * 100)
 }
 type Row = Record<string, any>
-function product(r: Row, shop = defaultShops[0].token, priority = 0): Product {
+function product(r: Row, shop = defaultShops[0].token, priority = 0, nickname = defaultShops[0].nickname): Product {
   const title = String(r.name ?? r.title ?? '')
   const key = String(r.goods_key ?? '')
   const minutes = warrantyMinutes(title)
@@ -90,7 +106,7 @@ function product(r: Row, shop = defaultShops[0].token, priority = 0): Product {
             : !Number.isSafeInteger(stock) || stock < min
               ? '库存未知或不足'
               : ''
-  return { shop, priority, key, title, minutes, price, stock, min, reason }
+  return { shop, nickname, priority, key, title, minutes, price, stock, min, reason }
 }
 
 export function paymentUrl(raw: string) {
@@ -167,6 +183,7 @@ export class Shop {
     private readonly contact = '',
     private readonly solve: Solver = recognize,
     private readonly shops: ShopInfo[] = defaultShops,
+    private readonly log: Log = noopLog,
   ) {}
 
   private async send(href: string, body: Row | undefined, ref: string) {
@@ -212,11 +229,15 @@ export class Shop {
   private async session() {
     if (!this.contact || Date.now() - this.verifiedAt < sessionTtl) return
     if (Date.now() < this.retryAt) throw new CheckoutError('店铺会话验证冷却中，稍后重试')
+    this.log.info({}, '开始建立店铺查询会话（验证码 + 联系方式查询）')
     for (let i = 0; i < 3; i++) {
       const c = await this.request('/shopApi/Common/captchaStart', { code: '' }, orderPage)
       const image = Buffer.from(await (await this.send(c.img_url, undefined, orderPage)).arrayBuffer())
       const code = await this.solve(image).catch(() => '')
-      if (!/^[A-Za-z0-9]{4}$/.test(code)) continue
+      if (!/^[A-Za-z0-9]{4}$/.test(code)) {
+        this.log.warn({ attempt: i + 1, length: code.length }, '验证码识别结果格式不对，重试')
+        continue
+      }
       const sign = createHash('md5')
         .update(createHash('md5').update(code + c.ip).digest('hex') + 'JING')
         .digest('hex')
@@ -224,12 +245,17 @@ export class Shop {
         if (/HTTP/.test(String(e?.message))) throw e
         return null
       })
-      if (!checked?.ticket) continue
+      if (!checked?.ticket) {
+        this.log.warn({ attempt: i + 1, code }, '验证码校验未通过，重试')
+        continue
+      }
       const keywords = this.contact
       await this.request('/shopApi/Order/list', { status: 999, current: 1, pageSize: 1, keywords, ticket: checked.ticket }, orderPage)
       this.verifiedAt = Date.now()
+      this.log.info({ attempt: i + 1 }, '店铺查询会话已建立')
       return
     }
+    this.log.warn({ cooldownSeconds: sessionCooldown / 1000 }, '验证码连续识别失败，进入冷却')
     this.retryAt = Date.now() + sessionCooldown
     throw new CheckoutError('验证码识别失败，稍后重试')
   }
@@ -250,7 +276,7 @@ export class Shop {
     for (let current = 1; current <= 50; current++) {
       const { rows, total } = await this.page(current, info.token)
       for (const r of rows) {
-        const p = product(r, info.token, priority)
+        const p = product(r, info.token, priority, info.nickname)
         if (products.has(p.key)) throw Error('商品分页发生变化')
         products.set(p.key, { ...p, page: current })
       }
@@ -262,22 +288,34 @@ export class Shop {
   }
 
   /** 按店铺优先级返回全部商品。首选店铺失败时抛错，本轮暂停；备选店铺失败时跳过，只用已读到的店铺。 */
-  async catalog(): Promise<Product[]> {
+  async catalog(shops: ShopInfo[] = this.shops): Promise<Product[]> {
     const all: Product[] = []
-    for (const [priority, info] of this.shops.entries()) {
+    for (const [priority, info] of shops.entries()) {
       try {
         all.push(...(await this.shopCatalog(info, priority)))
       } catch (e) {
+        this.log.warn({ shop: info.token, error: errText(e) }, priority === 0 ? '首选店铺读取失败，本轮暂停' : '备选店铺读取失败，已跳过')
         if (priority === 0) throw e
       }
     }
     return all
   }
 
+  /** 添加店铺前的只读核对：读取第一页，再读第一个商品详情取得店铺昵称。 */
+  async inspect(token: string): Promise<ShopInfo & { products: number }> {
+    if (!/^[\w-]{3,80}$/.test(token)) throw Error('店铺地址格式错误')
+    const { rows, total } = await this.page(1, token)
+    const key = String(rows[0]?.goods_key ?? '')
+    if (!/^[\w-]{3,80}$/.test(key)) throw Error('店铺没有可读取的商品，无法确认店铺昵称')
+    const d = await this.request('/shopApi/Shop/goodsInfo', { goods_key: key, trade_no: '' }, origin + '/item/' + key)
+    const nickname = String(d.user?.nickname ?? '').trim()
+    if (!nickname || nickname.length > 60) throw Error('无法确认店铺昵称')
+    return { token, nickname, products: Number(total ?? rows.length) }
+  }
+
   async prepare(p: Product, quantity = p.min, contact?: string): Promise<Checkout> {
-    const info = this.shops.find((s) => s.token === p.shop)
-    if (!info) throw Error('商品发生变化')
-    const token = info.token
+    if (!/^[\w-]{3,80}$/.test(p.shop) || !p.nickname) throw Error('商品发生变化')
+    const token = p.shop
     const channels: Row[] = await this.request('/shopApi/Shop/getUserChannel', { token }, shopUrl(token))
     const candidates = channels.filter((c) => c.status == null || Number(c.status) === 1)
     const pick = (pattern: RegExp) => candidates.find((c) => pattern.test([c.show_name, c.name, c.code].join(' ')))
@@ -291,9 +329,9 @@ export class Shop {
     if (!juuid) throw Error('无付款身份')
     const d = await this.request('/shopApi/Shop/goodsInfo', { goods_key: p.key, trade_no: '' }, origin + '/item/' + p.key)
     if (contact !== undefined) validateContact(contact, String(d.contact_format || 'any').toLowerCase())
-    const x = product({ ...d, goods_key: d.goods_key ?? p.key }, p.shop, p.priority)
+    const x = product({ ...d, goods_key: d.goods_key ?? p.key }, p.shop, p.priority, p.nickname)
     if (
-      d.user?.nickname !== info.nickname ||
+      d.user?.nickname !== p.nickname ||
       Number(d.status) !== 1 ||
       x.key !== p.key ||
       x.title !== p.title ||
@@ -305,7 +343,7 @@ export class Shop {
       throw Error('商品发生变化')
     // 商品详情经常没有库存。重新读取候选所在的整店分页，移页或库存不足时放弃本轮。
     const updated = (await this.page(p.page ?? 1, token)).rows
-      .map((row) => product(row, p.shop, p.priority))
+      .map((row) => product(row, p.shop, p.priority, p.nickname))
       .find((item) => item.key === p.key)
     if (
       !updated ||
@@ -360,6 +398,7 @@ export class Shop {
       this.request('/shopApi/Order/info', { trade_no: o.trade, query_password: o.password, dump: 1 }, orderPage)
     const d = await info().catch(async (e) => {
       if (!this.contact || !String(e?.message).startsWith('需要会话验证')) throw e
+      this.log.warn({ trade: o.trade }, '店铺提示会话失效，重新验证后重试')
       this.verifiedAt = 0
       await this.session()
       return info()

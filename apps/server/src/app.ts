@@ -1,6 +1,7 @@
 import { Restock } from './services/restock'
 import { Feishu } from './clients/feishu'
 import { Shop } from './clients/ldxp-shop'
+import { LogBuffer } from './lib/log'
 import { registerRestockApi } from './routes/restock'
 import fastifyStatic from '@fastify/static'
 import Fastify, { type FastifyInstance } from 'fastify'
@@ -90,9 +91,18 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
   }
 
   registerApi(app, { repo, sub2api: client, runner, importSettings })
-  const shop = new Shop(fetch, 1000, config.restock?.queryPassword, config.restock?.contact)
-  const restock = new Restock(repo, client, runner, shop, new Feishu(config.restock ?? {}), config.restock?.contact ?? '')
-  registerRestockApi(app, restock)
+  const logs = new LogBuffer()
+  const shop = new Shop(
+    fetch,
+    1000,
+    config.restock?.queryPassword,
+    config.restock?.contact,
+    undefined,
+    undefined,
+    logs.wrap(app.log.child({ module: 'shop' }), 'shop'),
+  )
+  const restock = new Restock(repo, client, runner, shop, new Feishu(config.restock ?? {}), config.restock?.contact ?? '', logs.wrap(app.log.child({ module: 'restock' }), 'restock'))
+  registerRestockApi(app, restock, logs)
   registerGuardApi(app, guard, repo)
   registerBoardApi(app, new OpsBoardService(client))
 

@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { CheckoutError, type Product, type Shop } from '../clients/ldxp-shop'
+import { CheckoutError, defaultShops, parseShopUrl, type Product, type Shop, type ShopInfo } from '../clients/ldxp-shop'
 import type { Feishu } from '../clients/feishu'
 import type { Sub2apiClient } from '../clients/sub2api-client'
 import type { Repository } from '../db/repository'
 import { parseAccountLines } from '../lib/parse-accounts'
+import { errText, noopLog, type Log } from '../lib/log'
 import { list, obj } from '../lib/raw'
 import type { JobRunner } from './job-runner'
 
@@ -19,12 +20,24 @@ export interface Rule {
   price: number
   plan: number
 }
+/** 下单店铺。列表顺序即优先级，第一项最优先。 */
+export interface ShopConfig extends ShopInfo {
+  enabled: boolean
+}
+/** 人工选定的商品。商品编号一致且标题未变才有效，清单顺序即优先级。 */
+export interface Chosen {
+  shop: string
+  key: string
+  title: string
+}
 export interface Settings {
   enabled: boolean
   dryRun: boolean
   interval: number
   budget: number
   rules: Rule[]
+  shops?: ShopConfig[]
+  picks?: Chosen[]
 }
 const defaults: Settings = { enabled: false, dryRun: true, interval: 60, budget: 500, rules: [] }
 type State = 'creating' | 'waiting' | 'paid' | 'importing' | 'testing' | 'review' | 'done' | 'closed'
@@ -78,6 +91,47 @@ function validate(s: Settings) {
     new Set(s.rules.map((r) => r.group)).size !== s.rules.length
   )
     throw Error('请检查预算、间隔或重复分组')
+  if (s.shops !== undefined) {
+    const t = s.shops
+    if (
+      !Array.isArray(t) ||
+      t.length < 1 ||
+      t.length > 10 ||
+      new Set(t.map((x) => x?.token)).size !== t.length ||
+      t.some(
+        (x) =>
+          !x ||
+          typeof x.token !== 'string' ||
+          !/^[\w-]{3,80}$/.test(x.token) ||
+          typeof x.nickname !== 'string' ||
+          !x.nickname.trim() ||
+          x.nickname.length > 60 ||
+          typeof x.enabled !== 'boolean',
+      )
+    )
+      throw Error('店铺清单无效')
+    if (!t.some((x) => x.enabled)) throw Error('至少启用一个店铺')
+  }
+  if (s.picks !== undefined) {
+    const t = s.picks
+    if (
+      !Array.isArray(t) ||
+      t.length > 50 ||
+      new Set(t.map((x) => x?.shop + '/' + x?.key)).size !== t.length ||
+      t.some(
+        (x) =>
+          !x ||
+          typeof x.shop !== 'string' ||
+          !/^[\w-]{3,80}$/.test(x.shop) ||
+          typeof x.key !== 'string' ||
+          !/^[\w-]{3,80}$/.test(x.key) ||
+          typeof x.title !== 'string' ||
+          !x.title.trim() ||
+          x.title.length > 300,
+      )
+    )
+      throw Error('人工选定清单无效')
+  }
   for (const r of s.rules) {
     if (
       typeof r.group !== 'string' ||
@@ -123,7 +177,22 @@ export function healthy(perf: Record<string, unknown> | undefined) {
   return pct === 0
 }
 
-type ShopPort = Pick<Shop, 'catalog' | 'prepare' | 'buy' | 'delivery'>
+/**
+ * 人工选定的商品排在最前，顺序同选定清单，其余商品保持原顺序。
+ * 商品编号一致且标题未变才有效。商品下架或标题改变时，该条记入 stale，不参与下单。
+ */
+export function withPicks(products: Product[], picks: Chosen[]) {
+  const first: Product[] = []
+  const stale: Chosen[] = []
+  for (const k of picks) {
+    const p = products.find((x) => x.shop === k.shop && x.key === k.key)
+    if (p && p.title === k.title) first.push(p)
+    else stale.push(k)
+  }
+  return { products: [...first, ...products.filter((p) => !first.includes(p))], picked: new Set(first), stale }
+}
+
+type ShopPort = Pick<Shop, 'catalog' | 'prepare' | 'buy' | 'delivery' | 'inspect'>
 type Bot = Pick<Feishu, 'send' | 'ready'>
 export class Restock {
   private timer?: NodeJS.Timeout
@@ -141,19 +210,39 @@ export class Restock {
     private shop: ShopPort,
     private bot: Bot,
     private contact: string,
+    private log: Log = noopLog,
   ) {}
+  private lastNote = new Map<string, string>()
+  private lastDelivery = new Map<string, string>()
 
   private perAccount() {
     return this.repo.getSetting<{ concurrencyLimit?: number }>('import')?.concurrencyLimit ?? null
   }
 
-  private settings() {
-    return this.repo.getSetting<Settings>('restock') ?? defaults
+  private settings(): Settings {
+    const s = this.repo.getSetting<Settings>('restock') ?? defaults
+    return { ...s, shops: s.shops ?? defaultShops.map((x) => ({ ...x, enabled: true })), picks: s.picks ?? [] }
+  }
+  /** 启用的店铺，按优先级排列。 */
+  private activeShops(): ShopInfo[] {
+    return this.settings()
+      .shops!.filter((x) => x.enabled)
+      .map(({ token, nickname }) => ({ token, nickname }))
+  }
+  /** 读取并确认店铺地址，返回可加入清单的店铺信息。只读，不下单。 */
+  async inspectShop(url: string) {
+    return this.shop.inspect(parseShopUrl(url))
   }
   save(s: Settings) {
     validate(s)
     if (s.enabled && !s.dryRun && (!this.bot.ready || !this.contact)) throw Error('请先配置飞书和购物联系方式')
+    if (s.shops) {
+      const kept = new Set(s.shops.map((x) => x.token))
+      const busy = this.repo.purchases<Purchase>().find((o) => active(o) && !kept.has(o.shop ?? defaultShops[0].token))
+      if (busy) throw Error('店铺 ' + (busy.shop ?? defaultShops[0].token) + ' 有未结订单，不能删除，可以先停用')
+    }
     this.repo.setSetting('restock', s)
+    this.log.info({ enabled: s.enabled, dryRun: s.dryRun, interval: s.interval, budget: s.budget, rules: s.rules.length }, '补货策略已保存')
     this.repo.setSetting('restock-splits', {})
     this.version++
     this.next = 0
@@ -184,11 +273,17 @@ export class Restock {
   }
 
   async scan() {
-    const products = (await this.shop.catalog()).sort(
+    const products = (await this.shop.catalog(this.activeShops())).sort(
       (a, b) => a.priority - b.priority || a.price - b.price || b.minutes - a.minutes || b.stock - a.stock || a.key.localeCompare(b.key),
     )
     this.products = products.filter((p) => /team/i.test(p.title))
     this.lastScan = Date.now()
+    const shops: Record<string, string> = {}
+    for (const p of products) {
+      const n = (shops[p.shop] ??= '0/0').split('/').map(Number)
+      shops[p.shop] = n[0] + (p.reason ? 0 : 1) + '/' + (n[1] + 1)
+    }
+    this.log.info({ shops }, '店铺扫描完成（各店铺 合格数/商品数）')
     return products
   }
   close(id: string) {
@@ -211,6 +306,7 @@ export class Restock {
     o.message = message
     o.notified = false
     this.repo.savePurchase(o, active(o))
+    this.log.info({ order: o.id, group: o.group, trade: o.trade, state, shop: o.shop }, '订单状态：' + message)
   }
   private async notify(o: Purchase) {
     if (o.notified || !['waiting', 'review', 'done'].includes(o.state)) return
@@ -236,15 +332,22 @@ export class Restock {
       await this.bot.send(text, o.id + '-' + o.state, o.state === 'waiting' ? o.url : undefined)
       o.notified = true
       this.repo.savePurchase(o, active(o))
-    } catch {
+      this.log.info({ order: o.id, trade: o.trade, state: o.state }, '飞书通知已发送')
+    } catch (e) {
       /* 下次轮询只重发通知，不重复下单 */
+      this.log.warn({ order: o.id, trade: o.trade, state: o.state, error: errText(e) }, '飞书通知发送失败，下次重试')
     }
   }
 
   start() {
     if (this.timer) return
+    const s = this.settings()
+    this.log.info(
+      { enabled: s.enabled, dryRun: s.dryRun, interval: s.interval, rules: s.rules.length, feishu: this.bot.ready, contact: !!this.contact },
+      '补货服务已启动',
+    )
     this.timer = setInterval(() => {
-      void this.tick(false).catch(() => {})
+      void this.tick(false).catch((e) => this.log.warn({ error: errText(e) }, '补货轮询异常'))
     }, 15000)
     this.timer.unref()
   }
@@ -271,6 +374,7 @@ export class Restock {
         try {
           await this.advance(o)
         } catch (e) {
+          this.log.warn({ order: o.id, trade: o.trade, state: o.state, error: errText(e) }, '订单推进失败')
           const manual = e instanceof CheckoutError && e.message.includes('人工验证')
           if (manual) this.change(o, 'review', '店铺要求人工验证，请到订单查询页核对并取货')
           else if ((o.state === 'waiting' || o.state === 'paid') && Date.now() - o.created < 900000)
@@ -288,6 +392,10 @@ export class Restock {
       if (!r.enabled) continue
       const note = (message: string, available?: number) => {
         this.decisions[r.group] = { message, available, at: Date.now() }
+        if (this.lastNote.get(r.group) !== message) {
+          this.lastNote.set(r.group, message)
+          this.log.info({ group: r.group, available }, '补货决策：' + message)
+        }
       }
       if (blocked.has(r.group)) {
         note('订单占用，暂停新购')
@@ -320,6 +428,10 @@ export class Restock {
           note('指定质量计划不可用', available)
           continue
         }
+        this.log.info(
+          { group: r.group, shop: p.shop, key: p.key, price: p.price, stock: p.stock, quantity: planned },
+          '已选商品，准备下单',
+        )
         const checkout = await this.shop.prepare(p, planned, this.contact)
         const fresh = await this.inventory(r)
         const quantity = Math.min(planned, this.missing(r, fresh.available))
@@ -372,12 +484,14 @@ export class Restock {
                 ? '店铺响应超时'
                 : '下单结果未知'
           if (e instanceof CheckoutError) o.trade = e.trade
+          this.log.warn({ order: o.id, group: o.group, trade: o.trade, error: errText(e) }, '下单失败或结果未知')
           this.change(o, 'review', reason + '，请先查单，不得重复支付')
         }
         note(o.message + fresh.qualityNote, fresh.available)
         await this.notify(o)
       } catch (e) {
         const message = e instanceof Error ? e.message : ''
+        this.log.warn({ group: r.group, error: errText(e) }, '补货检查失败，本轮暂停')
         if (['质量数据过期', '质量数据不完整'].includes(message)) this.next = Math.min(this.next, Date.now() + 15000)
         note(
           [
@@ -423,7 +537,8 @@ export class Restock {
     if (this.repo.purchases<Purchase>().some((o) => o.group === r.group))
       return { ...base, message: '原订单占用，暂停新购' + qualityNote }
     if (available >= threshold) return { ...base, message: '无需补货' + qualityNote }
-    const products = await this.scan()
+    const { products, picked, stale } = withPicks(await this.scan(), this.settings().picks!)
+    this.noteStale(stale)
     const remaining = Math.round(budget * 100) - this.view().spent
     const gap = Math.min(capacityMode ? Infinity : split || target, this.missing(r, available))
     for (const product of products) {
@@ -434,10 +549,26 @@ export class Restock {
         ...base,
         product,
         quantity,
-        message: product.key + ' × ' + quantity + ' · ¥' + ((quantity * product.price) / 100).toFixed(2) + qualityNote,
+        message:
+          (picked.has(product) ? '人工选定 ' : '') +
+          product.key +
+          ' × ' +
+          quantity +
+          ' · ¥' +
+          ((quantity * product.price) / 100).toFixed(2) +
+          qualityNote,
       }
     }
     return { ...base, message: '没有符合库存、单价和预算的商品' + qualityNote }
+  }
+
+  private staleNote = ''
+  // 失效的选定条目只在变化时写一次日志，避免每轮刷屏。
+  private noteStale(stale: Chosen[]) {
+    const text = stale.map((k) => k.shop + '/' + k.key).join(',')
+    if (text === this.staleNote) return
+    this.staleNote = text
+    if (stale.length) this.log.warn({ picks: stale.map((k) => ({ shop: k.shop, key: k.key, title: k.title })) }, '人工选定的商品已失效（下架或标题变化），本轮不参与下单')
   }
 
   private async inventory(rule: Rule) {
@@ -520,6 +651,11 @@ export class Restock {
     }
     if (o.state === 'waiting' || o.state === 'paid') {
       const cards = await this.shop.delivery(o)
+      const seen = cards === null ? '未付款' : Array.isArray(cards) ? '已发货 ' + cards.length + ' 条' : cards
+      if (this.lastDelivery.get(o.id) !== seen) {
+        this.lastDelivery.set(o.id, seen)
+        this.log.info({ order: o.id, trade: o.trade }, '取货查询：' + (seen === 'paid' ? '已付款，等待发货' : seen === 'closed' ? '订单已关闭' : seen))
+      }
       if (cards === 'closed') return this.change(o, 'review', '店铺已关闭订单或退款，请核对')
       if (cards === 'paid' || (cards && this.runner.currentJobId() !== null)) {
         if (Date.now() - o.created > 1800000) return this.change(o, 'review', '付款后发货或导入等待超时，请核对')

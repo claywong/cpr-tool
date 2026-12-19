@@ -1,13 +1,25 @@
 import type { FastifyInstance } from 'fastify'
+import type { LogBuffer } from '../lib/log'
 import type { Restock, Settings } from '../services/restock'
 
-export function registerRestockApi(app: FastifyInstance, service: Restock) {
+export function registerRestockApi(app: FastifyInstance, service: Restock, logs?: LogBuffer) {
   const view = () => ({ code: 200, message: 'OK', data: service.view() })
   app.get('/api/restock/sources', async (_, reply) => {
     try {
       return { code: 200, message: 'OK', data: await service.sources() }
     } catch {
       return reply.code(502).send({ code: 50201, message: '加载质量计划失败', data: null })
+    }
+  })
+  app.get('/api/restock/logs', async (_, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    return { code: 200, message: 'OK', data: logs?.list() ?? [] }
+  })
+  app.post<{ Body: { url: string } }>('/api/restock/shops/inspect', async (req, reply) => {
+    try {
+      return { code: 200, message: 'OK', data: await service.inspectShop(String(req.body?.url ?? '')) }
+    } catch (e) {
+      return reply.code(400).send({ code: 40002, message: e instanceof Error ? e.message : '店铺读取失败', data: null })
     }
   })
   app.get('/api/restock', async (_, reply) => {

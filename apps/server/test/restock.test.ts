@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadConfig } from '../src/config'
-import { defaultShops, warrantyMinutes, Shop } from '../src/clients/ldxp-shop'
+import { LogBuffer } from '../src/lib/log'
+import { defaultShops, parseShopUrl, warrantyMinutes, Shop } from '../src/clients/ldxp-shop'
 import { Feishu } from '../src/clients/feishu'
-import { Restock, type Settings } from '../src/services/restock'
+import { Restock, withPicks, type Settings } from '../src/services/restock'
 import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
 import { stubAuthSite } from './fake-auth-site'
 import { Sub2apiClient } from '../src/clients/sub2api-client'
@@ -74,13 +75,14 @@ const cfg: Settings = {
   budget: 300,
   rules: [{ group: '2', enabled: true, min: 2, target: 3, limit: 1, price: 80, plan: 0 }],
 }
-const product = { shop: 'GGBoy', priority: 0, key: 'abc', title: row.name, price: 7200, stock: 4, min: 1, minutes: 60, reason: '' }
+const product = { shop: 'GGBoy', nickname: 'GGBoy', priority: 0, key: 'abc', title: row.name, price: 7200, stock: 4, min: 1, minutes: 60, reason: '' }
 const order = { trade: '001', url: 'https://wzyp.cn/pay', amount: 7200 }
 const shop = {
   catalog: vi.fn(async () => [product]),
   prepare: vi.fn(async () => ({ channel: 32, channelName: '支付宝', juuid: 'buyer', password: 'p' })),
   buy: vi.fn(async () => order),
   delivery: vi.fn(async (): Promise<string[] | null> => null),
+  inspect: vi.fn(async (token: string) => ({ token, nickname: token + '🔥', products: 3 })),
 }
 const bot = { ready: true, send: vi.fn(async (..._args: unknown[]) => {}) }
 beforeEach(async () => {
@@ -533,6 +535,57 @@ describe('多店铺优先级', () => {
   })
 })
 
+describe('人工选定商品', () => {
+  const chosen = { ...product, key: 'pick', title: '人工选定的商品', price: 7900 }
+  const pick = { shop: 'GGBoy', key: 'pick', title: chosen.title }
+  const withPick = (picks: object[]) => service.save({ ...structuredClone(cfg), picks } as Settings)
+
+  it('选定商品先于自动选品，即使它更贵', async () => {
+    withPick([pick])
+    shop.catalog.mockResolvedValueOnce([product, chosen])
+    await service.tick()
+    expect(shop.buy).toHaveBeenCalledWith(expect.objectContaining({ key: 'pick' }), 1, 'me@example.org', expect.anything())
+  })
+
+  it('标题变化后选定失效，按原规则选品', async () => {
+    withPick([pick])
+    shop.catalog.mockResolvedValueOnce([product, { ...chosen, title: '改过的标题' }])
+    await service.tick()
+    expect(shop.buy).toHaveBeenCalledWith(expect.objectContaining({ key: 'abc' }), 1, 'me@example.org', expect.anything())
+  })
+
+  it('选定商品下架、超过价格上限或缺货时，跳过并按原规则选品', async () => {
+    withPick([pick])
+    for (const rows of [[product], [product, { ...chosen, price: 9000 }], [product, { ...chosen, reason: '库存未知或不足' }]]) {
+      repo.setSetting('restock-splits', {})
+      for (const o of repo.purchases<any>(true)) repo.savePurchase({ ...o, state: 'done' }, false)
+      shop.catalog.mockResolvedValueOnce(rows)
+      shop.buy.mockResolvedValueOnce({ ...order, trade: String(Math.random()) })
+      await service.tick()
+      expect(shop.buy).toHaveBeenLastCalledWith(expect.objectContaining({ key: 'abc' }), 1, 'me@example.org', expect.anything())
+    }
+  })
+
+  it('多个选定商品按清单顺序检查', () => {
+    const other = { ...chosen, key: 'other', title: '另一个' }
+    const out = withPicks([product, chosen, other], [{ shop: 'GGBoy', key: 'other', title: '另一个' }, pick, { shop: 'GGBoy', key: 'gone', title: 'x' }])
+    expect(out.products.map((p) => p.key)).toEqual(['other', 'pick', 'abc'])
+    expect(out.stale.map((k) => k.key)).toEqual(['gone'])
+  })
+
+  it('保存时拒绝重复、缺少标题和过多的选定', () => {
+    expect(() => withPick([pick, pick])).toThrow('人工选定清单无效')
+    expect(() => withPick([{ ...pick, title: ' ' }])).toThrow('人工选定清单无效')
+    expect(() => withPick([{ ...pick, key: 'a' }])).toThrow('人工选定清单无效')
+    expect(() => withPick(Array.from({ length: 51 }, (_, i) => ({ ...pick, key: 'k' + String(i).padStart(3, '0') })))).toThrow('人工选定清单无效')
+    expect(() => withPick([])).not.toThrow()
+  })
+
+  it('旧设置没有选定清单时，视图返回空清单', () => {
+    expect(service.view().settings.picks).toEqual([])
+  })
+})
+
 it('使用已核对的企业邮箱发送私聊，不复用其他应用的 open_id', async () => {
   const http = vi.fn(async (url: any, init: any) => {
     if (url.includes('/messages')) {
@@ -777,4 +830,124 @@ it('旧版暂停的订单缺失付款链接时保留占用，不触发补单或�
   expect(service.view().orders[0]).toMatchObject({ state: 'review', message: expect.stringContaining('原付款链接未保存') })
   expect(shop.buy).not.toHaveBeenCalled()
   expect(bot.send).not.toHaveBeenCalled()
+})
+
+it('运行日志缓冲只保留最近条目，最新在前，同时写入原日志器', () => {
+  const base = { info: vi.fn(), warn: vi.fn() }
+  const logs = new LogBuffer(3)
+  const log = logs.wrap(base, 'restock')
+  for (const n of [1, 2, 3, 4]) log.info({ n }, '第' + n + '条')
+  log.warn({ error: 'x' }, '告警')
+  expect(logs.list().map((e) => e.message)).toEqual(['告警', '第4条', '第3条'])
+  expect(logs.list(1)[0]).toMatchObject({ level: 'warn', module: 'restock', fields: { error: 'x' } })
+  expect(base.info).toHaveBeenCalledTimes(4)
+  expect(base.warn).toHaveBeenCalledWith({ error: 'x' }, '告警')
+})
+
+describe('店铺清单配置', () => {
+  it('只接受 wzyp.cn 的店铺地址', () => {
+    expect(parseShopUrl('https://wzyp.cn/shop/TomAI')).toBe('TomAI')
+    expect(parseShopUrl(' https://wzyp.cn/shop/Tom-AI_2/ ')).toBe('Tom-AI_2')
+    expect(parseShopUrl('wzyp.cn/shop/TomAI')).toBe('TomAI')
+    for (const bad of [
+      'http://wzyp.cn/shop/TomAI',
+      'https://evil.example/shop/TomAI',
+      'https://wzyp.cn.evil.example/shop/TomAI',
+      'https://user:pw@wzyp.cn/shop/TomAI',
+      'https://wzyp.cn/item/abc',
+      'https://wzyp.cn/shop/a',
+      'https://pay.ldxp.cn/shop/TomAI',
+      'TomAI',
+    ])
+      expect(() => parseShopUrl(bad)).toThrow()
+  })
+
+  it('核对店铺：读取第一个商品详情取得昵称', async () => {
+    const calls: string[] = []
+    const live = new Shop(
+      vi.fn(async (url: any, init: any) => {
+        calls.push(String(url).replace('https://wzyp.cn/shopApi/', ''))
+        if (url.endsWith('/goodsList')) return Response.json({ code: 1, data: { total: 7, list: [{ goods_key: 'key1' }] } })
+        if (url.endsWith('/goodsInfo')) {
+          expect(JSON.parse(init.body).goods_key).toBe('key1')
+          return Response.json({ code: 1, data: { user: { nickname: ' Foo🔥 ' } } })
+        }
+        throw Error('unexpected')
+      }) as any,
+      0,
+    )
+    expect(await live.inspect('Foo')).toEqual({ token: 'Foo', nickname: 'Foo🔥', products: 7 })
+    expect(calls).toEqual(['Shop/goodsList', 'Shop/goodsInfo'])
+    await expect(live.inspect('x')).rejects.toThrow('格式')
+  })
+
+  it('空店铺无法确认昵称', async () => {
+    const live = new Shop(vi.fn(async () => Response.json({ code: 1, data: { total: 0, list: [] } })) as any, 0)
+    await expect(live.inspect('Empty')).rejects.toThrow('昵称')
+  })
+
+  it('catalog 按传入清单的顺序分配优先级，商品带昵称', async () => {
+    const live = new Shop(
+      vi.fn(async (_: any, init: any) => {
+        const { token } = JSON.parse(init.body)
+        return Response.json({ code: 1, data: { total: 1, list: [{ ...row, goods_key: token + '1' }] } })
+      }) as any,
+      0,
+    )
+    const all = await live.catalog([
+      { token: 'Zed', nickname: 'Z' },
+      { token: 'Amy', nickname: 'A' },
+    ])
+    expect(all.map((p) => [p.shop, p.nickname, p.priority])).toEqual([
+      ['Zed', 'Z', 0],
+      ['Amy', 'A', 1],
+    ])
+  })
+
+  it('默认清单、保存校验、只扫描启用的店铺', async () => {
+    expect(service.view().settings.shops).toEqual([
+      { token: 'GGBoy', nickname: 'GGBoy', enabled: true },
+      { token: 'TomAI', nickname: 'TomAI🔥', enabled: true },
+    ])
+    const ok = { token: 'Foo', nickname: 'Foo🔥', enabled: true }
+    for (const shops of [[], [ok, ok], [{ ...ok, enabled: false }], [{ ...ok, token: 'a b' }], [{ ...ok, nickname: '' }], 'x']) {
+      expect(() => service.save({ ...cfg, shops: shops as any })).toThrow()
+    }
+    service.save({
+      ...cfg,
+      shops: [
+        { ...ok, enabled: false },
+        { token: 'TomAI', nickname: 'TomAI🔥', enabled: true },
+        { token: 'GGBoy', nickname: 'GGBoy', enabled: true },
+      ],
+    })
+    await service.scan()
+    expect(shop.catalog).toHaveBeenLastCalledWith([
+      { token: 'TomAI', nickname: 'TomAI🔥' },
+      { token: 'GGBoy', nickname: 'GGBoy' },
+    ])
+  })
+
+  it('有未结订单的店铺不能删除，只能停用', async () => {
+    await service.tick()
+    expect(service.view().orders[0]).toMatchObject({ shop: 'GGBoy', state: 'waiting' })
+    const tom = { token: 'TomAI', nickname: 'TomAI🔥', enabled: true }
+    expect(() => service.save({ ...cfg, shops: [tom] })).toThrow('未结订单')
+    expect(() =>
+      service.save({ ...cfg, shops: [{ token: 'GGBoy', nickname: 'GGBoy', enabled: false }, tom] }),
+    ).not.toThrow()
+  })
+
+  it('接口核对店铺地址，地址错误返回 400', async () => {
+    const app = (await import('fastify')).default()
+    const { registerRestockApi } = await import('../src/routes/restock')
+    registerRestockApi(app, service)
+    const post = (url: string) => app.inject({ method: 'POST', url: '/api/restock/shops/inspect', payload: { url } })
+    const good = await post('https://wzyp.cn/shop/Foo')
+    expect(good.json().data).toEqual({ token: 'Foo', nickname: 'Foo🔥', products: 3 })
+    const bad = await post('https://evil.example/shop/Foo')
+    expect(bad.statusCode).toBe(400)
+    expect(shop.inspect).toHaveBeenCalledTimes(1)
+    await app.close()
+  })
 })

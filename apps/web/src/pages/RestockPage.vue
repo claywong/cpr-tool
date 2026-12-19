@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   NAlert,
   NButton,
   NCard,
   NDataTable,
   NEmpty,
+  NInput,
   NInputNumber,
   NSelect,
   NSpace,
@@ -30,7 +31,19 @@ interface Rule {
   price: number
   plan: number
 }
+interface ShopConfig {
+  token: string
+  nickname: string
+  enabled: boolean
+}
+interface Chosen {
+  shop: string
+  key: string
+  title: string
+}
 interface Settings {
+  shops: ShopConfig[]
+  picks: Chosen[]
   enabled: boolean
   dryRun: boolean
   budget: number
@@ -121,6 +134,30 @@ function orderPrice(o: Order) {
 const items = computed(() => [...(info.value?.products ?? [])].sort(
     (a, b) => Number(!!a.reason) - Number(!!b.reason) || a.priority - b.priority,
   ))
+const sameItem = (a: Chosen, b: Chosen) => a.shop === b.shop && a.key === b.key
+const chosenIndex = (p: Chosen) => draft.value?.picks.findIndex((k) => sameItem(k, p)) ?? -1
+function toggleChosen(p: Product) {
+  const list = draft.value?.picks
+  if (!list) return
+  const i = chosenIndex(p)
+  if (i >= 0) list.splice(i, 1)
+  else if (list.length >= 50) notify.warning('最多选定 50 个商品')
+  else list.push({ shop: p.shop, key: p.key, title: p.title })
+}
+function moveChosen(i: number, step: number) {
+  const list = draft.value?.picks
+  if (!list || i + step < 0 || i + step >= list.length) return
+  list.splice(i + step, 0, ...list.splice(i, 1))
+}
+// 与服务端规则一致：商品编号一致且标题未变才有效。
+function chosenState(k: Chosen) {
+  const p = info.value?.products.find((x) => sameItem(x, k))
+  if (!p) return { type: 'error' as const, text: '失效：最近一次扫描中没有该商品' }
+  if (p.title !== k.title) return { type: 'error' as const, text: '失效：标题已变化，请重新选定' }
+  if (p.reason) return { type: 'warning' as const, text: '暂不可买：' + p.reason }
+  return { type: 'success' as const, text: '有效' }
+}
+const chosenRows = computed(() => (draft.value?.picks ?? []).map((k) => ({ ...k, state: chosenState(k) })))
 const cols: DataTableColumns<Product> = [
   { title: '店铺', key: 'shop', width: 80 },
   {
@@ -139,9 +176,83 @@ const cols: DataTableColumns<Product> = [
     width: 190,
     render: (p) => p.reason || h(NTag, { type: 'success', size: 'small' }, () => '候选'),
   },
+  {
+    title: '人工选定',
+    key: 'chosen',
+    width: 120,
+    render: (p) => {
+      const i = chosenIndex(p)
+      return h(
+        NButton,
+        { size: 'tiny', type: i >= 0 ? 'primary' : 'default', onClick: () => toggleChosen(p) },
+        () => (i >= 0 ? '#' + (i + 1) + ' 取消' : '选定'),
+      )
+    },
+  },
 ]
+interface LogRow {
+  time: number
+  level: 'info' | 'warn'
+  module: string
+  message: string
+  fields: Record<string, unknown>
+}
+const logs = ref<LogRow[]>([])
+const logCols: DataTableColumns<LogRow> = [
+  { title: '时间', key: 'time', width: 90, render: (r) => new Date(r.time).toLocaleTimeString('zh-CN', { hour12: false }) },
+  {
+    title: '级别',
+    key: 'level',
+    width: 70,
+    render: (r) => h(NTag, { type: r.level === 'warn' ? 'warning' : 'default', size: 'small' }, () => (r.level === 'warn' ? '告警' : '信息')),
+  },
+  { title: '模块', key: 'module', width: 80, render: (r) => (r.module === 'shop' ? '店铺' : '补货') },
+  { title: '内容', key: 'message', minWidth: 260 },
+  {
+    title: '详情',
+    key: 'fields',
+    minWidth: 260,
+    render: (r) =>
+      h('span', { class: 'muted' }, Object.entries(r.fields).map(([k, v]) => k + '=' + (typeof v === 'object' ? JSON.stringify(v) : v)).join(' · ')),
+  },
+]
+async function loadLogs() {
+  try {
+    logs.value = await request<LogRow[]>('/api/restock/logs')
+  } catch (e) {
+    notify.error((e as Error).message)
+  }
+}
+watch(tab, (t) => t === 'logs' && void loadLogs())
+const shopUrl = ref('')
+const adding = ref(false)
+async function addShop() {
+  const list = draft.value?.shops
+  if (!list || !shopUrl.value.trim() || adding.value) return
+  adding.value = true
+  try {
+    const shop = await request<{ token: string; nickname: string; products: number }>('/api/restock/shops/inspect', {
+      method: 'POST',
+      body: JSON.stringify({ url: shopUrl.value }),
+    })
+    if (list.some((s) => s.token === shop.token)) return notify.warning('店铺已在清单中')
+    list.push({ token: shop.token, nickname: shop.nickname, enabled: true })
+    shopUrl.value = ''
+    notify.success('已读取 ' + shop.nickname + '，共 ' + shop.products + ' 个商品。点击「保存策略」后生效')
+  } catch (e) {
+    notify.error((e as Error).message)
+  } finally {
+    adding.value = false
+  }
+}
+function moveShop(i: number, step: number) {
+  const list = draft.value?.shops
+  if (!list || i + step < 0 || i + step >= list.length) return
+  list.splice(i + step, 0, ...list.splice(i, 1))
+}
 let timer: number
 async function refresh() {
+  if (tab.value === 'logs') await loadLogs()
   if (busy.value) return
   try {
     const result = await request<Status>('/api/restock')
@@ -234,7 +345,10 @@ onBeforeUnmount(() => window.clearInterval(timer))
     >
     <n-space v-if="info && draft" vertical :size="16">
       <n-space justify="space-between" align="center">
-        <span>GGBoy 优先，TomAI 备选 · Team 5x / 10x · 标题承诺降智质保 ≥ 30 分钟</span>
+        <span
+          >{{ info.settings.shops.filter((s) => s.enabled).map((s) => s.nickname).join(' > ') }} · Team 5x / 10x · 标题承诺降智质保 ≥
+          30 分钟</span
+        >
         <span
           >今日预算占用 <b>{{ cash(info.spent) }}</b> / ¥{{ info.settings.budget }}</span
         >
@@ -255,6 +369,35 @@ onBeforeUnmount(() => window.clearInterval(timer))
                 >每日预算（元）<n-input-number v-model:value="draft.budget" :min="0.01" :precision="2" style="width: 140px"
               /></label>
             </n-space>
+            <n-card size="small" title="下单店铺（从上到下，优先级递减）">
+              <n-space vertical :size="10">
+                <n-alert type="info"
+                  >上面的店铺有合格商品时，只在它里面选最低价。没有时才看下一个店铺。修改后点击「保存策略」生效。</n-alert
+                >
+                <n-space v-for="(s, i) in draft.shops" :key="s.token" align="center" :size="12">
+                  <n-tag size="small">{{ i + 1 }}</n-tag>
+                  <a :href="'https://wzyp.cn/shop/' + encodeURIComponent(s.token)" target="_blank" rel="noreferrer"
+                    >{{ s.nickname }}</a
+                  >
+                  <span class="muted">{{ s.token }}</span>
+                  <label><n-switch v-model:value="s.enabled" size="small" /> 启用</label>
+                  <n-button size="tiny" :disabled="i === 0" @click="moveShop(i, -1)">上移</n-button>
+                  <n-button size="tiny" :disabled="i === draft.shops.length - 1" @click="moveShop(i, 1)">下移</n-button>
+                  <n-button size="tiny" text type="error" :disabled="draft.shops.length === 1" @click="draft.shops.splice(i, 1)"
+                    >删除</n-button
+                  >
+                </n-space>
+                <n-space align="center">
+                  <n-input
+                    v-model:value="shopUrl"
+                    placeholder="粘贴店铺地址，格式 wzyp.cn/shop/店铺名"
+                    style="width: 360px"
+                    @keyup.enter="addShop"
+                  />
+                  <n-button :loading="adding" :disabled="!shopUrl.trim()" @click="addShop">添加店铺</n-button>
+                </n-space>
+              </n-space>
+            </n-card>
             <n-empty v-if="!draft.rules.length" description="添加检查分组，设置目标并发和采购上限" />
             <n-card v-for="(r, i) in draft.rules" :key="i" size="small">
               <n-space vertical :size="12">
@@ -357,7 +500,30 @@ onBeforeUnmount(() => window.clearInterval(timer))
             <n-alert type="warning"
               >仅按标题判断质保，详情可能与标题冲突。每笔订单都会重新扫描全店，并应用分组限价。</n-alert
             >
-            <n-data-table :columns="cols" :data="items" :pagination="{ pageSize: 12 }" :scroll-x="760" />
+            <n-alert type="info"
+              >人工选定的商品先于自动选品，按清单顺序检查。商品链接一致且标题未变才有效，标题变化后自动失效。选定商品仍须满足价格上限、质保、库存和预算，不满足时自动选品。没有选定时按原规则下单。</n-alert
+            >
+            <n-card v-if="draft" size="small" title="人工选定（从上到下，优先级递减）">
+              <n-empty v-if="!chosenRows.length" description="没有选定商品，按原规则自动选品" />
+              <n-space v-else vertical :size="8">
+                <n-space v-for="(k, i) in chosenRows" :key="k.shop + '/' + k.key" align="center" :size="12">
+                  <span>#{{ i + 1 }}</span>
+                  <n-tag size="small">{{ k.shop }}</n-tag>
+                  <a :href="'https://wzyp.cn/item/' + encodeURIComponent(k.key)" target="_blank" rel="noreferrer">{{
+                    k.title
+                  }}</a>
+                  <n-tag :type="k.state.type" size="small">{{ k.state.text }}</n-tag>
+                  <n-button size="tiny" :disabled="i === 0" @click="moveChosen(i, -1)">上移</n-button>
+                  <n-button size="tiny" :disabled="i === chosenRows.length - 1" @click="moveChosen(i, 1)">下移</n-button>
+                  <n-button size="tiny" text type="error" @click="draft.picks.splice(i, 1)">移除</n-button>
+                </n-space>
+              </n-space>
+              <n-space align="center" style="margin-top: 12px">
+                <n-button type="primary" :disabled="!dirty" :loading="busy" @click="act('', true)">保存策略</n-button>
+                <span v-if="dirty" class="muted">修改尚未保存，保存后生效</span>
+              </n-space>
+            </n-card>
+            <n-data-table :columns="cols" :data="items" :pagination="{ pageSize: 12 }" :scroll-x="880" />
           </n-space>
         </n-tab-pane>
         <n-tab-pane name="orders" tab="采购订单">
@@ -390,6 +556,12 @@ onBeforeUnmount(() => window.clearInterval(timer))
                 </n-space>
               </n-space>
             </n-card>
+          </n-space>
+        </n-tab-pane>
+        <n-tab-pane name="logs" tab="运行日志">
+          <n-space vertical>
+            <n-alert type="info">最近 200 条，每 10 秒刷新。服务重启后清空。完整日志在服务的标准输出里。</n-alert>
+            <n-data-table :columns="logCols" :data="logs" :pagination="{ pageSize: 20 }" :scroll-x="780" />
           </n-space>
         </n-tab-pane>
       </n-tabs>

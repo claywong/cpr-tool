@@ -30,8 +30,10 @@ export class Feishu {
       headers,
       body: data instanceof FormData ? data : JSON.stringify(data),
     })
-    const result = (await res.json()) as { code: number; tenant_access_token?: string; data?: { image_key?: string } }
-    if (!res.ok || result.code !== 0) throw Error('飞书请求失败')
+    const result = (await res.json()) as { code: number; msg?: string; tenant_access_token?: string; data?: { image_key?: string } }
+    // 只带状态码、飞书错误码和飞书返回的简短说明，不含令牌或请求内容。
+    if (!res.ok || result.code !== 0)
+      throw Error('飞书请求失败（HTTP ' + res.status + '，代码 ' + result.code + '：' + String(result.msg ?? '').slice(0, 80) + '）')
     return result
   }
 
