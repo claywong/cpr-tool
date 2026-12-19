@@ -497,11 +497,8 @@ onBeforeUnmount(() => window.clearInterval(timer))
                 >候选 {{ items.filter((p) => !p.reason).length }} / {{ items.length }} · {{ time(info.lastScan) }}</span
               ></n-space
             >
-            <n-alert type="warning"
-              >仅按标题判断质保，详情可能与标题冲突。每笔订单都会重新扫描全店，并应用分组限价。</n-alert
-            >
             <n-alert type="info"
-              >人工选定的商品先于自动选品，按清单顺序检查。商品链接一致且标题未变才有效，标题变化后自动失效。选定商品仍须满足价格上限、质保、库存和预算，不满足时自动选品。没有选定时按原规则下单。</n-alert
+              >系统只按标题判断质保。选定前请核对商品详情。选定商品先于自动选品，链接一致且标题未变才有效，仍须满足价格上限、库存和预算。</n-alert
             >
             <n-card v-if="draft" size="small" title="人工选定（从上到下，优先级递减）">
               <n-empty v-if="!chosenRows.length" description="没有选定商品，按原规则自动选品" />
