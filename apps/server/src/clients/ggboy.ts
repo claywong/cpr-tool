@@ -2,10 +2,21 @@ import { createHash, randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const origin = 'https://wzyp.cn'
-const token = 'GGBoy'
-const shop = origin + '/shop/' + token
+const shopUrl = (token: string) => origin + '/shop/' + token
+
+/** 下单店铺，数组顺序即优先级。nickname 用于核对商品确实属于该店铺。 */
+export interface ShopInfo {
+  token: string
+  nickname: string
+}
+export const defaultShops: ShopInfo[] = [
+  { token: 'GGBoy', nickname: 'GGBoy' },
+  { token: 'TomAI', nickname: 'TomAI🔥' },
+]
 
 export interface Product {
+  shop: string // 店铺 token
+  priority: number // 店铺优先级，越小越优先
   page?: number
   key: string
   title: string
@@ -60,7 +71,7 @@ function cents(raw: unknown) {
   return Math.round(Number(raw) * 100)
 }
 type Row = Record<string, any>
-function product(r: Row): Product {
+function product(r: Row, shop = defaultShops[0].token, priority = 0): Product {
   const title = String(r.name ?? r.title ?? '')
   const key = String(r.goods_key ?? '')
   const minutes = warrantyMinutes(title)
@@ -79,7 +90,7 @@ function product(r: Row): Product {
             : !Number.isSafeInteger(stock) || stock < min
               ? '库存未知或不足'
               : ''
-  return { key, title, minutes, price, stock, min, reason }
+  return { shop, priority, key, title, minutes, price, stock, min, reason }
 }
 
 export function paymentUrl(raw: string) {
@@ -155,6 +166,7 @@ export class Shop {
     private readonly queryPassword?: string,
     private readonly contact = '',
     private readonly solve: Solver = recognize,
+    private readonly shops: ShopInfo[] = defaultShops,
   ) {}
 
   private async send(href: string, body: Row | undefined, ref: string) {
@@ -187,7 +199,7 @@ export class Shop {
     return r
   }
 
-  private async request(path: string, body?: Row, ref = shop) {
+  private async request(path: string, body: Row | undefined, ref: string) {
     const r = await this.send(path, body, ref)
     if (!body) return r.text()
     const data = (await r.json().catch(() => null)) as Row | null
@@ -222,26 +234,23 @@ export class Shop {
     throw new CheckoutError('验证码识别失败，稍后重试')
   }
 
-  private async page(current: number) {
-    const data = await this.request('/shopApi/Shop/goodsList', {
-      token,
-      current,
-      pageSize: 50,
-      goods_type: 'card',
-      keywords: '',
-      category_id: '',
-    })
+  private async page(current: number, token: string) {
+    const data = await this.request(
+      '/shopApi/Shop/goodsList',
+      { token, current, pageSize: 50, goods_type: 'card', keywords: '', category_id: '' },
+      shopUrl(token),
+    )
     const rows: Row[] = Array.isArray(data) ? data : data.list
     if (!Array.isArray(rows)) throw Error('商品页缺失')
     return { rows, total: data.total }
   }
 
-  async catalog(): Promise<Product[]> {
+  private async shopCatalog(info: ShopInfo, priority: number): Promise<Product[]> {
     const products = new Map<string, Product>()
     for (let current = 1; current <= 50; current++) {
-      const { rows, total } = await this.page(current)
+      const { rows, total } = await this.page(current, info.token)
       for (const r of rows) {
-        const p = product(r)
+        const p = product(r, info.token, priority)
         if (products.has(p.key)) throw Error('商品分页发生变化')
         products.set(p.key, { ...p, page: current })
       }
@@ -252,23 +261,39 @@ export class Shop {
     throw Error('店铺列表不完整')
   }
 
+  /** 按店铺优先级返回全部商品。首选店铺失败时抛错，本轮暂停；备选店铺失败时跳过，只用已读到的店铺。 */
+  async catalog(): Promise<Product[]> {
+    const all: Product[] = []
+    for (const [priority, info] of this.shops.entries()) {
+      try {
+        all.push(...(await this.shopCatalog(info, priority)))
+      } catch (e) {
+        if (priority === 0) throw e
+      }
+    }
+    return all
+  }
+
   async prepare(p: Product, quantity = p.min, contact?: string): Promise<Checkout> {
-    const channels: Row[] = await this.request('/shopApi/Shop/getUserChannel', { token })
+    const info = this.shops.find((s) => s.token === p.shop)
+    if (!info) throw Error('商品发生变化')
+    const token = info.token
+    const channels: Row[] = await this.request('/shopApi/Shop/getUserChannel', { token }, shopUrl(token))
     const candidates = channels.filter((c) => c.status == null || Number(c.status) === 1)
     const pick = (pattern: RegExp) => candidates.find((c) => pattern.test([c.show_name, c.name, c.code].join(' ')))
     const ali = pick(/支付宝|alipay/i)
     const channel = Number((ali ?? pick(/微信|wechat|wxpay/i))?.id)
     if (!Number.isSafeInteger(channel) || channel <= 0) throw Error('无付款渠道')
-    const script: string = await this.request('/shopApi/Shop/buyerBlackJs?token=' + token)
+    const script: string = await this.request('/shopApi/Shop/buyerBlackJs?token=' + token, undefined, shopUrl(token))
     const src = script.match(/iframe\.src\s*=\s*['"]([^'"]+)/)?.[1] ?? '/shopApi/common/buyerBlackIframe'
-    const frame: string = await this.request(src)
+    const frame: string = await this.request(src, undefined, shopUrl(token))
     const juuid = frame.match(/\bjuuid\s*=\s*['"]([\w-]{1,32})['"]/)?.[1]
     if (!juuid) throw Error('无付款身份')
     const d = await this.request('/shopApi/Shop/goodsInfo', { goods_key: p.key, trade_no: '' }, origin + '/item/' + p.key)
     if (contact !== undefined) validateContact(contact, String(d.contact_format || 'any').toLowerCase())
-    const x = product({ ...d, goods_key: d.goods_key ?? p.key })
+    const x = product({ ...d, goods_key: d.goods_key ?? p.key }, p.shop, p.priority)
     if (
-      d.user?.nickname !== token ||
+      d.user?.nickname !== info.nickname ||
       Number(d.status) !== 1 ||
       x.key !== p.key ||
       x.title !== p.title ||
@@ -279,7 +304,9 @@ export class Shop {
     )
       throw Error('商品发生变化')
     // 商品详情经常没有库存。重新读取候选所在的整店分页，移页或库存不足时放弃本轮。
-    const updated = (await this.page(p.page ?? 1)).rows.map(product).find((item) => item.key === p.key)
+    const updated = (await this.page(p.page ?? 1, token)).rows
+      .map((row) => product(row, p.shop, p.priority))
+      .find((item) => item.key === p.key)
     if (
       !updated ||
       updated.reason ||

@@ -38,6 +38,8 @@ interface Settings {
   rules: Rule[]
 }
 interface Product {
+  shop: string
+  priority: number
   key: string
   title: string
   minutes: number
@@ -116,8 +118,11 @@ function orderPrice(o: Order) {
     '标价 ' + cash(quote) + ' · 应付 ' + cash(o.amount) + '（偏差 ' + (((o.amount - quote) * 100) / quote).toFixed(2) + '%）'
   )
 }
-const items = computed(() => [...(info.value?.products ?? [])].sort((a, b) => Number(!!a.reason) - Number(!!b.reason)))
+const items = computed(() => [...(info.value?.products ?? [])].sort(
+    (a, b) => Number(!!a.reason) - Number(!!b.reason) || a.priority - b.priority,
+  ))
 const cols: DataTableColumns<Product> = [
+  { title: '店铺', key: 'shop', width: 80 },
   {
     title: '商品标题',
     key: 'title',
@@ -229,7 +234,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
     >
     <n-space v-if="info && draft" vertical :size="16">
       <n-space justify="space-between" align="center">
-        <span>GGBoy · Team 5x / 10x · 标题承诺降智质保 ≥ 30 分钟</span>
+        <span>GGBoy 优先，TomAI 备选 · Team 5x / 10x · 标题承诺降智质保 ≥ 30 分钟</span>
         <span
           >今日预算占用 <b>{{ cash(info.spent) }}</b> / ¥{{ info.settings.budget }}</span
         >

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadConfig } from '../src/config'
-import { warrantyMinutes, Shop } from '../src/clients/ggboy'
+import { defaultShops, warrantyMinutes, Shop } from '../src/clients/ggboy'
 import { Feishu } from '../src/clients/feishu'
 import { Restock, type Settings } from '../src/services/restock'
 import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
@@ -41,7 +41,7 @@ it('分页读全店，忽略详情描述，每次重新读取', async () => {
       data: { total: 2, list: [{ ...row, goods_key: 'sku' + p, description: '不保降智', price: 80 - p }] },
     })
   })
-  const shop = new Shop(call, 0)
+  const shop = new Shop(call, 0, undefined, '', undefined, defaultShops.slice(0, 1))
   expect((await shop.catalog()).map((i) => i.key)).toEqual(['sku2', 'sku1'])
   await shop.catalog()
   expect(call).toHaveBeenCalledTimes(4)
@@ -74,7 +74,7 @@ const cfg: Settings = {
   budget: 300,
   rules: [{ group: '2', enabled: true, min: 2, target: 3, limit: 1, price: 80, plan: 0 }],
 }
-const product = { key: 'abc', title: row.name, price: 7200, stock: 4, min: 1, minutes: 60, reason: '' }
+const product = { shop: 'GGBoy', priority: 0, key: 'abc', title: row.name, price: 7200, stock: 4, min: 1, minutes: 60, reason: '' }
 const order = { trade: '001', url: 'https://wzyp.cn/pay', amount: 7200 }
 const shop = {
   catalog: vi.fn(async () => [product]),
@@ -268,7 +268,7 @@ it('真实协议桩：重查库存，按渠道名回退微信，匹配发货并�
     RESTOCK_CONTACT: 'owner@example.org',
     RESTOCK_QUERY_PASSWORD: 'exampleSecret',
   })
-  const live = new Shop(call, 0, config.restock?.queryPassword)
+  const live = new Shop(call, 0, config.restock?.queryPassword, '', undefined, defaultShops.slice(0, 1))
   const [p] = await live.catalog()
   const checkout = await live.prepare(p)
   expect(checkout.password).toBe('exampleSecret')
@@ -465,6 +465,71 @@ describe('取货会话', () => {
   it('店铺返回 403 时抛出人工验证错误', async () => {
     const { live } = shop(vi.fn(), true)
     await expect(live.delivery(order)).rejects.toThrow('人工验证')
+  })
+})
+
+describe('多店铺优先级', () => {
+  const rows = (token: string, price: number) => ({
+    total: 1,
+    list: [{ ...row, goods_key: token + '1', price, extend: { ...row.extend, stock_count: 5 } }],
+  })
+  const reply = (v: object) => Response.json({ code: 1, data: v })
+  const market = (fail: string[] = []) =>
+    new Shop(
+      vi.fn(async (_: any, init: any) => {
+        const { token } = JSON.parse(init.body)
+        if (fail.includes(token)) return new Response('x', { status: 500 })
+        return reply(rows(token, token === 'GGBoy' ? 80 : 50))
+      }) as any,
+      0,
+    )
+
+  it('先 GGBoy，后 TomAI，每个商品带店铺和优先级', async () => {
+    const all = await market().catalog()
+    expect(all.map((p) => [p.shop, p.priority, p.key])).toEqual([
+      ['GGBoy', 0, 'GGBoy1'],
+      ['TomAI', 1, 'TomAI1'],
+    ])
+  })
+
+  it('备选店铺失败时跳过，首选店铺失败时暂停', async () => {
+    expect((await market(['TomAI']).catalog()).map((p) => p.shop)).toEqual(['GGBoy'])
+    await expect(market(['GGBoy']).catalog()).rejects.toThrow()
+  })
+
+  it('TomAI 商品使用 TomAI 的昵称校验和店铺页', async () => {
+    const seen: string[] = []
+    const live = new Shop(
+      vi.fn(async (url: any, init: any) => {
+        const data = JSON.parse(init.body || '{}')
+        seen.push(url + ' ' + init.headers.Referer)
+        if (url.endsWith('/goodsList')) return reply(rows('TomAI', 50))
+        if (url.endsWith('/goodsInfo'))
+          return reply({ ...row, goods_key: 'TomAI1', price: 50, status: 1, extend: { limit_count: 1, query_password_status: 0 }, user: { nickname: 'TomAI🔥' } })
+        if (url.endsWith('/getUserChannel')) return reply([{ id: 1, name: '支付宝' }])
+        if (url.includes('buyerBlackJs')) return new Response("iframe.src='/shopApi/common/buyerBlackIframe'")
+        if (url.includes('buyerBlackIframe')) return new Response("const juuid='buyer'")
+        throw Error('unexpected ' + url + JSON.stringify(data))
+      }) as any,
+      0,
+    )
+    const tom = (await live.catalog()).find((p) => p.shop === 'TomAI')!
+    await expect(live.prepare(tom)).resolves.toMatchObject({ channel: 1 })
+    expect(seen.some((s) => s.endsWith('https://wzyp.cn/shop/TomAI'))).toBe(true)
+  })
+
+  it('GGBoy 有合格商品时不买更便宜的 TomAI，GGBoy 无合格商品时回退 TomAI', async () => {
+    const tom = { ...product, shop: 'TomAI', priority: 1, key: 'tom', price: 5000 }
+    shop.catalog.mockResolvedValueOnce([product, tom])
+    await service.tick()
+    expect(shop.buy).toHaveBeenCalledWith(expect.objectContaining({ shop: 'GGBoy' }), 1, 'me@example.org', expect.anything())
+    expect(service.view().orders[0].shop).toBe('GGBoy')
+    repo.setSetting('restock-splits', {})
+    for (const o of repo.purchases<any>(true)) repo.savePurchase({ ...o, state: 'done' }, false)
+    shop.catalog.mockResolvedValueOnce([{ ...product, reason: '库存未知或不足' }, tom])
+    shop.buy.mockResolvedValueOnce({ ...order, trade: '002' })
+    await service.tick()
+    expect(shop.buy).toHaveBeenLastCalledWith(expect.objectContaining({ shop: 'TomAI' }), 1, 'me@example.org', expect.anything())
   })
 })
 

@@ -33,6 +33,7 @@ interface Purchase {
   group: string
   name: string
   created: number
+  shop?: string
   key: string
   title: string
   minutes: number
@@ -184,7 +185,7 @@ export class Restock {
 
   async scan() {
     const products = (await this.shop.catalog()).sort(
-      (a, b) => a.price - b.price || b.minutes - a.minutes || b.stock - a.stock || a.key.localeCompare(b.key),
+      (a, b) => a.priority - b.priority || a.price - b.price || b.minutes - a.minutes || b.stock - a.stock || a.key.localeCompare(b.key),
     )
     this.products = products.filter((p) => /team/i.test(p.title))
     this.lastScan = Date.now()
@@ -332,6 +333,7 @@ export class Restock {
           group: r.group,
           name,
           created: Date.now(),
+          shop: p.shop,
           key: p.key,
           title: p.title,
           quantity,
