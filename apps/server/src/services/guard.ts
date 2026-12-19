@@ -8,7 +8,7 @@ import { JobAlreadyRunningError, NothingToRunError, type JobRunner } from './job
  * 安全设计：
  * - 只对白名单里的凭据类原因动作；被封、未验证只告警。
  * - 同一账号最多自动尝试 3 次，间隔 30 分钟 / 2 小时 / 6 小时；之后放弃，等人处理。
- * - 每轮、每日有上限；连续 3 次任务全部失败时守护自动关闭。
+ * - 每轮、每日有上限；连续 3 次任务全部失败时只记录事件并发飞书通知，守护保持开启。
  * - 默认关闭，默认干跑（只记录「将会重新导入」）。
  * - 同邮箱在 sub2api 里有多个账号（每个工作空间一条）时，按邮箱合并为一个候选。
  * @author wangzhong
@@ -40,6 +40,8 @@ export const KNOWN_REASONS = [...DEFAULT_GUARD_SETTINGS.reasons, ...ALERT_ONLY_R
 export const BACKOFF_MINUTES = [30, 120, 360]
 export const MAX_ATTEMPTS = BACKOFF_MINUTES.length
 const MAX_CONSECUTIVE_FAILED_JOBS = 3
+/** 连续失败的飞书通知最短间隔，避免长期故障时刷屏。 */
+const NOTIFY_INTERVAL_MS = 6 * 3_600_000
 const SETTINGS_KEY = 'guard'
 const META_KEY = 'guardMeta'
 const LAST_KEY = 'guardLast'
@@ -102,6 +104,7 @@ export function normalizeGuardSettings(input: unknown): GuardSettings {
 
 interface GuardMeta {
   consecutiveFailedJobs: number
+  lastNotifiedAt?: string
 }
 
 export class GuardService {
@@ -116,6 +119,7 @@ export class GuardService {
     private readonly sub2api: Sub2apiClient,
     private readonly runner: JobRunner,
     private readonly now: () => Date = () => new Date(),
+    private readonly notify?: (text: string, id: string) => Promise<void>,
   ) {}
 
   getSettings(): GuardSettings {
@@ -292,7 +296,7 @@ export class GuardService {
     void this.runner.whenIdle().then(() => this.afterJob(todo))
   }
 
-  /** 任务结束后记录结果；连续多次整批失败则关闭守护。 */
+  /** 任务结束后记录结果；连续多次整批失败时记录事件并通知，不关闭守护。 */
   private afterJob(todo: Candidate[]): void {
     let failed = 0
     for (const c of todo) {
@@ -303,12 +307,17 @@ export class GuardService {
     }
     const meta = this.repo.getSetting<GuardMeta>(META_KEY) ?? { consecutiveFailedJobs: 0 }
     meta.consecutiveFailedJobs = failed === todo.length ? meta.consecutiveFailedJobs + 1 : 0
-    this.repo.setSetting(META_KEY, meta)
     if (meta.consecutiveFailedJobs >= MAX_CONSECUTIVE_FAILED_JOBS) {
-      this.repo.setSetting(SETTINGS_KEY, { ...this.getSettings(), enabled: false })
-      this.repo.setSetting(META_KEY, { consecutiveFailedJobs: 0 })
-      this.repo.addGuardEvent('auto_disabled', null, null, `连续 ${MAX_CONSECUTIVE_FAILED_JOBS} 次自动重新导入全部失败，守护已自动关闭`)
+      const text = `连续 ${MAX_CONSECUTIVE_FAILED_JOBS} 次自动重新导入全部失败，守护保持开启，请检查转换站、代理和验证码服务`
+      meta.consecutiveFailedJobs = 0
+      this.repo.addGuardEvent('repeated_failure', null, null, text)
+      const at = this.now()
+      if (this.notify && (!meta.lastNotifiedAt || at.getTime() - Date.parse(meta.lastNotifiedAt) >= NOTIFY_INTERVAL_MS)) {
+        meta.lastNotifiedAt = at.toISOString()
+        void this.notify('【守护告警】' + text, 'guard-' + at.getTime()).catch(() => {})
+      }
     }
+    this.repo.setSetting(META_KEY, meta)
   }
 }
 

@@ -74,7 +74,8 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
     importSettings,
   )
 
-  const guard = new GuardService(repo, client, runner, now)
+  const feishu = new Feishu(config.restock ?? {})
+  const guard = new GuardService(repo, client, runner, now, feishu.ready ? (text, id) => feishu.send(text, id) : undefined)
 
   // D10：设置 TOOL_TOKEN 后，所有 /api/* 要求 Bearer 令牌（SSE 可用 ?token=）。
   if (config.toolToken) {
@@ -101,7 +102,7 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
     undefined,
     logs.wrap(app.log.child({ module: 'shop' }), 'shop'),
   )
-  const restock = new Restock(repo, client, runner, shop, new Feishu(config.restock ?? {}), config.restock?.contact ?? '', logs.wrap(app.log.child({ module: 'restock' }), 'restock'))
+  const restock = new Restock(repo, client, runner, shop, feishu, config.restock?.contact ?? '', logs.wrap(app.log.child({ module: 'restock' }), 'restock'))
   registerRestockApi(app, restock, logs)
   registerGuardApi(app, guard, repo)
   registerBoardApi(app, new OpsBoardService(client))

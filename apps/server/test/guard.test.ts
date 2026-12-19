@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildApp, type BuiltApp } from '../src/app'
 import { Sub2apiClient } from '../src/clients/sub2api-client'
 import type { AppConfig } from '../src/config'
-import { GuardSettingsError } from '../src/services/guard'
+import { GuardService, GuardSettingsError } from '../src/services/guard'
 import { stubAuthSite } from './fake-auth-site'
 import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
 
@@ -180,6 +180,22 @@ describe('守护', () => {
     await built.runner.whenIdle()
     expect(built.repo.getView(1)).toMatchObject({ status: 'auth_failed' })
     expect(built.repo.listGuardEvents().map((e) => e.kind)).toContain('reimport_failed')
+  })
+
+  it('连续 3 次整批失败：记录告警并通知，守护保持开启，6 小时内不重复通知', async () => {
+    addLocal('a@example.com')
+    enable('auto')
+    const notify = vi.fn(async (_text: string, _id: string) => {})
+    const guard = new GuardService(built.repo, new Sub2apiClient(fake.url, 'KEY', { retries: 0 }), built.runner, () => clock, notify)
+    const failedJob = () => (guard as any).afterJob([{ email: 'a@example.com', reason: 'credential_invalid', localAccountId: 1 }])
+    for (let i = 0; i < 6; i++) failedJob()
+    expect(built.guard.getSettings().enabled).toBe(true)
+    expect(built.repo.listGuardEvents().filter((e) => e.kind === 'repeated_failure')).toHaveLength(2)
+    expect(built.repo.listGuardEvents().map((e) => e.kind)).not.toContain('auto_disabled')
+    expect(notify).toHaveBeenCalledTimes(1)
+    clock = new Date(clock.getTime() + 7 * 3_600_000)
+    for (let i = 0; i < 3; i++) failedJob()
+    expect(notify).toHaveBeenCalledTimes(2)
   })
 
   it('任务运行中：本轮跳过并记录 busy', async () => {
