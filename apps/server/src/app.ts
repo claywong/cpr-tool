@@ -1,6 +1,6 @@
 import { Restock } from './services/restock'
 import { Feishu } from './clients/feishu'
-import { Shop } from './clients/ggboy'
+import { Shop } from './clients/ldxp-shop'
 import { registerRestockApi } from './routes/restock'
 import fastifyStatic from '@fastify/static'
 import Fastify, { type FastifyInstance } from 'fastify'

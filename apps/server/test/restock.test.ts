@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadConfig } from '../src/config'
-import { defaultShops, warrantyMinutes, Shop } from '../src/clients/ggboy'
+import { defaultShops, warrantyMinutes, Shop } from '../src/clients/ldxp-shop'
 import { Feishu } from '../src/clients/feishu'
 import { Restock, type Settings } from '../src/services/restock'
 import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { CheckoutError, type Product, type Shop } from '../clients/ggboy'
+import { CheckoutError, type Product, type Shop } from '../clients/ldxp-shop'
 import type { Feishu } from '../clients/feishu'
 import type { Sub2apiClient } from '../clients/sub2api-client'
 import type { Repository } from '../db/repository'

@@ -1,6 +1,6 @@
 import QRCode from 'qrcode'
 import { createHash } from 'node:crypto'
-import { paymentUrl } from './ggboy'
+import { paymentUrl } from './ldxp-shop'
 
 interface BotConfig {
   appId?: string
