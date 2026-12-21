@@ -526,7 +526,8 @@ onBeforeUnmount(() => window.clearInterval(timer))
         </n-tab-pane>
         <n-tab-pane name="orders" tab="采购订单">
           <n-empty v-if="!info.orders.length" description="近 30 天没有订单" />
-          <n-space vertical>
+          <!-- 不用 n-space：它会把动态长度的 v-for 当作固定子节点，订单数变化后会多渲染一张旧卡片。 -->
+          <div class="orders">
             <n-card v-for="o in info.orders" :key="o.id" size="small">
               <n-space vertical>
                 <n-space justify="space-between"
@@ -561,7 +562,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
                 </n-space>
               </n-space>
             </n-card>
-          </n-space>
+          </div>
         </n-tab-pane>
         <n-tab-pane name="logs" tab="运行日志">
           <n-space vertical>
@@ -582,6 +583,11 @@ onBeforeUnmount(() => window.clearInterval(timer))
 .fields > div {
   display: grid;
   gap: 6px;
+}
+.orders {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 :deep(a:not(.n-button)) {
   color: inherit;
