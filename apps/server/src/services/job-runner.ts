@@ -286,7 +286,7 @@ export class JobRunner extends EventEmitter {
       await this.syncModels(jobId, s, ids)
       if (cfg.registerCredentialOps) await this.enrollCredentialOps(jobId, s, ids)
       // 必须在登记凭证运营之后：sub2api 在「按请求分散」模式下不允许首次 2FA 登记。
-      await this.applyRequestProxies(jobId, s, ids.filter((id) => !beforeIds.has(id)))
+      await this.applyRequestProxies(jobId, s, after.filter((a) => !beforeIds.has(a.id)))
       this.repo.markImported(s.id, ids)
       this.repo.setJobItem(jobId, s.id, 'imported', null)
       this.emit('event', {
@@ -303,15 +303,16 @@ export class JobRunner extends EventEmitter {
    * 「按请求分散」模式：给本次新建的账号写入多代理出口。已有账号保持原配置。
    * 失败只记日志，账号保留单代理，不影响导入结果。
    */
-  private async applyRequestProxies(jobId: number, s: AccountSecrets, newIds: string[]): Promise<void> {
-    if (newIds.length === 0) return
-    try {
-      const proxyIds = await this.importSettings.requestProxyIds()
-      if (proxyIds.length === 0) return
-      await this.sub2api.setRequestProxies(newIds, proxyIds)
-      this.log(jobId, `${s.email}：账号 ${newIds.join('、')} 已设为按请求分散（${proxyIds.length} 个代理）`)
-    } catch (e) {
-      this.log(jobId, `${s.email}：设置按请求分散代理失败，沿用单代理：${scrub(e instanceof Error ? e.message : String(e))}`)
+  private async applyRequestProxies(jobId: number, s: AccountSecrets, created: Sub2apiAccount[]): Promise<void> {
+    for (const acc of created) {
+      try {
+        const proxyIds = await this.importSettings.pickRequestProxies(acc.outboundProxyId)
+        if (proxyIds.length === 0) return
+        await this.sub2api.setRequestProxies([acc.id], proxyIds)
+        this.log(jobId, `${s.email}：账号 ${acc.id} 已设为按请求分散（${proxyIds.length} 个代理）`)
+      } catch (e) {
+        this.log(jobId, `${s.email}：账号 ${acc.id} 设置按请求分散代理失败，沿用单代理：${scrub(e instanceof Error ? e.message : String(e))}`)
+      }
     }
   }
 

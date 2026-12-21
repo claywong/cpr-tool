@@ -369,18 +369,36 @@ describe('JobRunner', () => {
       expect(fake.accounts.map((a) => a.proxy_id)).toEqual([1, 2, 1])
     })
 
-    it('按请求分散：新账号先绑定第一个代理，登记凭证运营之后再写入多代理，只对新建账号生效', async () => {
+    it('按请求分散：每个新账号随机 3 个代理（含已绑定的），登记凭证运营之后才写入，每个账号独立随机', async () => {
+      for (const id of [4, 5, 6])
+        fake.proxies.push({ id, name: 'p' + id, protocol: 'http', host: '10.0.0.' + id, port: 8000 + id, status: 'active', extraCount: 9 })
+      const pool = ['1', '2', '4', '5', '6']
+      await settings.save({ proxyMode: 'request', proxyIds: pool })
+      add('alice@example.com')
+      add('bob@example.com')
+      await run()
+      const bulk = fake.bulkUpdates.filter((b) => b.extra)
+      expect(bulk).toHaveLength(2)
+      for (const name of ['alice@example.com', 'bob@example.com']) {
+        const acc = fake.accounts.find((a) => a.name === name)
+        const call = bulk.find((b) => b.account_ids[0] === acc?.id)
+        const ids = (call?.extra?.openai_proxy_ids as number[]) ?? []
+        expect(call?.extra?.openai_proxy_mode).toBe('request')
+        expect(ids).toHaveLength(3)
+        expect(new Set(ids).size).toBe(3)
+        expect(ids.every((id) => pool.includes(String(id)))).toBe(true)
+        expect(ids).toContain(acc?.proxy_id)
+      }
+      expect(fake.credentialOps).toHaveLength(2)
+      expect(statusOf('alice@example.com').status).toBe('imported')
+    })
+
+    it('按请求分散：可用代理只有 2 个时，每个账号使用这 2 个', async () => {
       await settings.save({ proxyMode: 'request', proxyIds: ['1', '2'] })
       add('alice@example.com')
       await run()
-      const alice = fake.accounts.find((a) => a.name === 'alice@example.com')
-      expect(alice?.proxy_id).toBe(1)
-      const bulk = fake.bulkUpdates.filter((b) => b.extra)
-      expect(bulk).toEqual([
-        { account_ids: [alice?.id], extra: { openai_proxy_mode: 'request', openai_proxy_ids: [1, 2] } },
-      ])
-      expect(fake.credentialOps).toHaveLength(1)
-      expect(statusOf('alice@example.com').status).toBe('imported')
+      const call = fake.bulkUpdates.find((b) => b.extra)
+      expect([...((call?.extra?.openai_proxy_ids as number[]) ?? [])].sort()).toEqual([1, 2])
     })
 
     it('按请求分散：启用的代理不足 2 个时，导入前就失败并说明原因，不创建账号', async () => {

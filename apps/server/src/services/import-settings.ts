@@ -46,6 +46,8 @@ export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
 }
 
 const SETTINGS_KEY = 'import'
+/** 「按请求分散」模式下，每个新账号随机分配的代理个数。 */
+const REQUEST_PROXY_COUNT = 3
 const CURSOR_KEY = 'proxyCursor'
 const MODES: ProxyMode[] = ['none', 'fixed', 'rotate', 'least_used', 'request']
 
@@ -146,6 +148,21 @@ export class ImportSettingsService {
   }
 
   /**
+   * 为一个新账号随机选出写入的多代理：先放入账号已绑定的代理（若仍在可选池里），再随机补足到 REQUEST_PROXY_COUNT 个。
+   * 池里不足 REQUEST_PROXY_COUNT 个时全部使用。
+   */
+  async pickRequestProxies(bound: string | null): Promise<string[]> {
+    const pool = await this.requestProxyIds()
+    const first = bound && pool.includes(bound) ? [bound] : []
+    const rest = pool.filter((id) => !first.includes(id))
+    for (let i = rest.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1))
+      ;[rest[i], rest[j]] = [rest[j], rest[i]]
+    }
+    return [...first, ...rest].slice(0, REQUEST_PROXY_COUNT)
+  }
+
+  /**
    * 为一次导入决定分组、并发、优先级与账号代理。每个邮箱调用一次。
    * @param reuseProxyId 该邮箱在 sub2api 中已有账号绑定的代理 ID。开启「复用代理」且该代理仍启用时直接使用，不推进轮换游标。
    */
@@ -179,8 +196,9 @@ export class ImportSettingsService {
       notes.push(`固定代理 ${hit ? `${hit.name}（${endpointOf(hit.endpoint)}）` : proxyId}`)
     } else if (s.proxyMode === 'request') {
       // 账号仍绑定一个单代理（兜底，也供首次登记凭证运营使用）；按请求分散在导入完成后由 requestProxyIds 设置。
-      proxyId = (await this.requestProxyIds())[0]
-      notes.push(`按请求分散，${s.proxyIds.length} 个代理`)
+      const pool = await this.requestProxyIds()
+      proxyId = pool[Math.floor(Math.random() * pool.length)]
+      notes.push(`按请求分散，每个账号随机 ${REQUEST_PROXY_COUNT} 个代理`)
     } else if (s.proxyMode === 'rotate' || s.proxyMode === 'least_used') {
       const all = (await this.sub2api.listProxies()).filter((p) => p.enabled)
       const pool = s.proxyMode === 'rotate' && s.proxyIds.length > 0 ? all.filter((p) => s.proxyIds.includes(p.id)) : all
