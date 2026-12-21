@@ -2,4 +2,6 @@ packages:
   - apps/*
 allowBuilds:
   better-sqlite3: true
+  core-js: false
   esbuild: true
+  protobufjs: false
