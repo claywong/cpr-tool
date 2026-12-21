@@ -41,7 +41,8 @@ export interface RunnerConfig {
  * 邮箱重复、结果未知（import_unknown）不重试，重试可能重复建号。
  */
 const TRANSIENT = /超时|没有返回|net::ERR|ERR_|连接|访问失败|代理连通性|Turnstile|辅助验证|未能读取有效账号会话|无法查询 sub2api|fetch failed|ECONN|ETIMEDOUT|HTTP 5\d\d/i
-const REAUTH = /需要邮箱验证码|需要手机验证|没有唯一的 Team/
+const NOT_UNIQUE = /没有唯一的(?:Team|付费)/ // 旧版本的错误文案含 Team，保留匹配
+const REAUTH = new RegExp('需要邮箱验证码|需要手机验证|' + NOT_UNIQUE.source)
 export const isRetryable = (status: string, error: string | null) =>
   status === 'free_only' ||
   ((status === 'auth_failed' || status === 'import_failed') && (TRANSIENT.test(error ?? '') || REAUTH.test(error ?? '')))
@@ -103,7 +104,7 @@ export class JobRunner extends EventEmitter {
         })
         if (!again.length) break
         // 已暂存的授权结果有问题（工作空间不唯一）时，清掉暂存结果，让重试重新授权而不是只重试导入。
-        for (const id of again) if (/没有唯一的 Team/.test(this.repo.getView(id)?.error ?? '')) this.repo.clearRt(id)
+        for (const id of again) if (NOT_UNIQUE.test(this.repo.getView(id)?.error ?? '')) this.repo.clearRt(id)
         this.log(jobId, `${again.length} 个账号导入失败，等待后自动重试（第 ${n}/${retries} 次）`)
         await this.wait(this.cfg.retryDelayMs ?? 30000)
         if (this.stopRequested) break
@@ -246,8 +247,11 @@ export class JobRunner extends EventEmitter {
     }
     const cfg = this.importSettings.get()
     if (purchaseGroup) {
-      incoming = incoming.filter(a => ['team','business'].includes(String(a.credentials?.plan_type).toLowerCase()))
-      if (incoming.length !== 1) return this.fail(jobId, s, 'import_failed', '采购账号没有唯一的 Team 工作空间')
+      // 有 Team 类空间时只取它（忽略同邮箱的个人 plus 空间）；没有时取付费空间（plus、pro 等）。必须正好 1 个。
+      const paid = incoming.filter((a) => !isFree(a))
+      const team = paid.filter(isTeamLike)
+      incoming = team.length ? team : paid
+      if (incoming.length !== 1) return this.fail(jobId, s, 'import_failed', '采购账号没有唯一的付费工作空间')
     }
     if (cfg.cleanupFree) incoming = incoming.filter((a) => !isFree(a))
     if (incoming.length === 0) {
@@ -391,4 +395,6 @@ export class JobRunner extends EventEmitter {
 }
 
 const wsOf = (a: DataAccount): string => String(a.credentials?.chatgpt_account_id ?? '')
+/** Team / Business 类空间。plan_type 可能是 team、business，或 self_serve_business_prolite 这类带前后缀的值。 */
+const isTeamLike = (a: DataAccount): boolean => /team|business/.test(String(a.credentials?.plan_type ?? '').toLowerCase())
 const isFree = (a: DataAccount): boolean => String(a.credentials?.plan_type ?? '').toLowerCase() === 'free'

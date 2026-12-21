@@ -165,6 +165,53 @@ describe('JobRunner', () => {
       expect(statusOf('multi-carol@example.com')).toMatchObject({ status: 'imported', attempts: 2 })
     })
 
+    it('采购账号的 Business 空间套餐为 self_serve_business_prolite 时，按 Team 类空间导入，不重试', async () => {
+      add('multi-dave@example.com')
+      const real = stubAuthSite(authCalls)
+      runner = retrying({
+        authorizeBatch: async (accounts, opts) => {
+          const rs = await real.authorizeBatch(accounts, opts)
+          return rs.map((r) => ({
+            ...r,
+            accounts: r.accounts?.map((a) => ({
+              ...a,
+              credentials: { ...a.credentials, plan_type: a.credentials.plan_type === 'team' ? 'self_serve_business_prolite' : 'free' },
+            })),
+          }))
+        },
+      } as AuthSiteClient)
+      await run({ purchaseGroup: '2' })
+      expect(authCalls).toHaveLength(1)
+      expect(statusOf('multi-dave@example.com')).toMatchObject({ status: 'imported', attempts: 1 })
+      expect(fake.accounts.map((a) => a.credentials.plan_type)).toEqual(['self_serve_business_prolite'])
+    })
+
+    it('采购账号只有 plus 或 pro 付费空间时也导入；同时有 plus 和 Team 时取 Team', async () => {
+      add('multi-erin@example.com')
+      add('multi-frank@example.com')
+      const real = stubAuthSite(authCalls)
+      runner = retrying({
+        authorizeBatch: async (accounts, opts) => {
+          const rs = await real.authorizeBatch(accounts, opts)
+          return rs.map((r) => ({
+            ...r,
+            accounts: r.accounts?.map((a) => ({
+              ...a,
+              credentials: {
+                ...a.credentials,
+                // erin：plus 加 free；frank：plus 加 Business
+                plan_type: r.email?.includes('erin') ? (a.credentials.plan_type === 'team' ? 'free' : 'pro') : a.credentials.plan_type,
+              },
+            })),
+          }))
+        },
+      } as AuthSiteClient)
+      await run({ purchaseGroup: '2' })
+      expect(statusOf('multi-erin@example.com')).toMatchObject({ status: 'imported', attempts: 1 })
+      expect(statusOf('multi-frank@example.com')).toMatchObject({ status: 'imported', attempts: 1 })
+      expect(fake.accounts.map((a) => a.credentials.plan_type).sort()).toEqual(['pro', 'team'])
+    })
+
     it('账号被拒绝等不在重试范围的失败（密码错误）只尝试一次', async () => {
       add('alice@example.com')
       runner = retrying(flaky('密码错误', 5))

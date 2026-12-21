@@ -672,6 +672,17 @@ it('账号已取回但导入核对失败的订单可以恢复核对，不重复�
   expect(service.view().orders[0]).toMatchObject({ state: 'importing', notified: true })
 })
 
+it('恢复导入核对时，未导入成功的账号按采购分组重新启动导入任务', async () => {
+  await service.tick()
+  const o0 = repo.purchases<any>(true)[0]
+  const [accountId] = repo.addMany([{ email: 'x@example.com', password: 'p', mfaSecret: 's' }]).addedIds
+  repo.setStatus(accountId, 'import_failed', '采购账号没有唯一的 Team 工作空间')
+  repo.savePurchase({ ...o0, state: 'review', message: '导入、分组核对或触发质量计划失败，请检查', local: [accountId] }, true)
+  const start = vi.spyOn(runner, 'start').mockReturnValue(1)
+  service.resume(o0.id)
+  expect(start).toHaveBeenCalledWith({ ids: [accountId], purchaseGroup: o0.group })
+})
+
 describe('人工选定商品', () => {
   const chosen = { ...product, key: 'pick', title: '人工选定的商品', price: 7900 }
   const pick = { shop: 'GGBoy', key: 'pick', title: chosen.title }

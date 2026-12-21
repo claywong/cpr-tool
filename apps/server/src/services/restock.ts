@@ -297,15 +297,15 @@ export class Restock {
     this.split(o.group, 0)
     this.change(o, 'closed', '人工核对后解除占用')
   }
+  /** 可以自动核查的人工核对订单：已有店铺订单号，账号尚未导入，原因是可重试的取货或交付问题。 */
+  private recheckable(o: Purchase) {
+    return o.state === 'review' && !!o.trade && !o.local?.length && RECHECKABLE.test(o.message)
+  }
   /**
    * 恢复自动处理。适用两种人工核对订单：
    * - 自动核查（见 RECHECKABLE）：回到等待付款，重新向店铺取货并计时 30 分钟，不重复发飞书通知。
    * - 账号已取回，但导入、分组核对或触发质量计划失败：回到导入核对，账号已在目标分组时继续质检。
    */
-  /** 可以自动核查的人工核对订单：已有店铺订单号，账号尚未导入，原因是可重试的取货或交付问题。 */
-  private recheckable(o: Purchase) {
-    return o.state === 'review' && !!o.trade && !o.local?.length && RECHECKABLE.test(o.message)
-  }
   resume(id: string) {
     if (this.running) throw Error('检查中，请稍后再试')
     const o = this.repo.purchases<Purchase>().find((x) => x.id === id)
@@ -313,6 +313,14 @@ export class Restock {
       this.change(o, 'importing', '已恢复，重新核对导入和分组')
       o.notified = true
       this.repo.savePurchase(o, true)
+      // 账号还没导入成功时，先用采购分组重新跑导入任务，再核对。
+      const failed = o.local.filter((id) => ['import_failed', 'auth_failed', 'free_only'].includes(this.repo.getView(id)?.status ?? ''))
+      if (failed.length && this.runner.currentJobId() === null)
+        try {
+          this.runner.start({ ids: failed, purchaseGroup: o.group })
+        } catch (e) {
+          this.log.warn({ order: o.id, error: errText(e) }, '恢复时启动导入任务失败，等待下一轮核对')
+        }
       this.next = 0
       return
     }
