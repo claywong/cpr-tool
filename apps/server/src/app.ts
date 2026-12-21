@@ -70,7 +70,7 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
     repo,
     client,
     'authorizeBatch' in authSite ? authSite : new AuthSiteRouter(authSite, () => importSettings.get().authProvider),
-    { batchSize: config.batchSize, batchTimeoutMs: config.batchTimeoutMs },
+    { batchSize: config.batchSize, batchTimeoutMs: config.batchTimeoutMs, qualityWaitMs: config.qualityWaitMs },
     importSettings,
   )
 

@@ -7,11 +7,12 @@ import { AUTH_PROVIDERS, type AuthProvider } from '../clients/auth-router'
  * - groupIds 为空：账号不加入任何分组。
  * - concurrencyLimit / priority / rateMultiplier 为 null：沿用转换站导出的值。
  * - proxyMode：none 不指定；fixed 固定一个；rotate 在所选代理间按顺序轮换（未选则用全部启用代理）；
- *   least_used 每次选「启用且绑定账号数最少」的代理。
+ *   least_used 每次选「启用且绑定账号数最少」的代理；
+ *   request 按请求分散：每个新账号同时可用所选的全部代理（至少 2 个），逻辑请求走在途较少的一个。
  * - reuseProxy：同邮箱在 sub2api 里已有账号并绑定了启用的代理时，新账号沿用该代理，不再按策略选。
  * @author wangzhong
  */
-export type ProxyMode = 'none' | 'fixed' | 'rotate' | 'least_used'
+export type ProxyMode = 'none' | 'fixed' | 'rotate' | 'least_used' | 'request'
 
 export interface ImportSettings {
   groupIds: string[]
@@ -46,7 +47,7 @@ export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
 
 const SETTINGS_KEY = 'import'
 const CURSOR_KEY = 'proxyCursor'
-const MODES: ProxyMode[] = ['none', 'fixed', 'rotate', 'least_used']
+const MODES: ProxyMode[] = ['none', 'fixed', 'rotate', 'least_used', 'request']
 
 /** `socks5://1.2.3.4:1080` → `1.2.3.4:1080`；无法解析时原样返回。 */
 export function endpointOf(endpoint: string): string {
@@ -77,6 +78,9 @@ export function normalizeSettings(input: unknown): ImportSettings {
   if (!MODES.includes(merged.proxyMode as ProxyMode)) throw new SettingsError('proxyMode 取值不合法')
   if (merged.proxyMode === 'fixed' && merged.proxyIds.length !== 1) {
     throw new SettingsError('固定代理模式必须恰好选择 1 个代理')
+  }
+  if (merged.proxyMode === 'request' && new Set(merged.proxyIds).size < 2) {
+    throw new SettingsError('按请求分散模式至少选择 2 个代理')
   }
   return {
     groupIds: [...new Set(merged.groupIds)],
@@ -129,6 +133,19 @@ export class ImportSettingsService {
   }
 
   /**
+   * 「按请求分散」模式下返回要写入账号的代理 ID（仅启用的）；其他模式返回 null。
+   * 可用代理少于 2 个时抛出 SettingsError，避免悄悄退化成单代理。
+   */
+  async requestProxyIds(): Promise<string[]> {
+    const s = this.get()
+    if (s.proxyMode !== 'request') return []
+    const enabled = new Set((await this.sub2api.listProxies()).filter((p) => p.enabled).map((p) => p.id))
+    const ids = s.proxyIds.filter((id) => enabled.has(id))
+    if (ids.length < 2) throw new SettingsError(`按请求分散需要至少 2 个启用的代理，当前只有 ${ids.length} 个可用`)
+    return ids
+  }
+
+  /**
    * 为一次导入决定分组、并发、优先级与账号代理。每个邮箱调用一次。
    * @param reuseProxyId 该邮箱在 sub2api 中已有账号绑定的代理 ID。开启「复用代理」且该代理仍启用时直接使用，不推进轮换游标。
    */
@@ -160,6 +177,10 @@ export class ImportSettingsService {
       proxyId = s.proxyIds[0]
       const hit = (await this.sub2api.listProxies()).find((p) => p.id === proxyId)
       notes.push(`固定代理 ${hit ? `${hit.name}（${endpointOf(hit.endpoint)}）` : proxyId}`)
+    } else if (s.proxyMode === 'request') {
+      // 账号仍绑定一个单代理（兜底，也供首次登记凭证运营使用）；按请求分散在导入完成后由 requestProxyIds 设置。
+      proxyId = (await this.requestProxyIds())[0]
+      notes.push(`按请求分散，${s.proxyIds.length} 个代理`)
     } else if (s.proxyMode === 'rotate' || s.proxyMode === 'least_used') {
       const all = (await this.sub2api.listProxies()).filter((p) => p.enabled)
       const pool = s.proxyMode === 'rotate' && s.proxyIds.length > 0 ? all.filter((p) => s.proxyIds.includes(p.id)) : all

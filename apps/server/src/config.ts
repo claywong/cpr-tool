@@ -19,6 +19,8 @@ export interface AppConfig {
   sessionSiteUrl: string
   batchSize: number
   batchTimeoutMs: number
+  /** 导入后等待质量计划并触发首次降智检测的最长毫秒数，0 关闭。 */
+  qualityWaitMs?: number
   headless: boolean
   dbPath: string
   publicDir: string
@@ -58,6 +60,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sessionSiteUrl: env.SESSION_SITE_URL?.trim() || 'https://session.ameng2027.xyz/',
     batchSize: Number(env.BATCH_SIZE ?? 10),
     batchTimeoutMs: Number(env.BATCH_TIMEOUT_MS ?? 20 * 60 * 1000),
+    qualityWaitMs: Number(env.QUALITY_WAIT_MS ?? 90 * 1000),
     headless: (env.HEADLESS ?? 'true') !== 'false',
     dbPath: env.DB_PATH?.trim() || resolve(rootDir, 'data/cpr-tool.db'),
     restock: {

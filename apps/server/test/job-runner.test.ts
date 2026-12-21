@@ -89,6 +89,59 @@ describe('JobRunner', () => {
     })
   })
 
+  describe('导入后触发降智检测', () => {
+    const quality = { quality: { expected_answer: 'x' } }
+    const runnerWith = (qualityWaitMs?: number) => {
+      runner = new JobRunner(repo, client, stubAuthSite(authCalls), { batchSize: 2, batchTimeoutMs: 30_000, qualityWaitMs, qualityPollMs: 10 }, settings)
+      runner.on('event', (e: JobEvent) => events.push(e))
+    }
+    const accountId = (email: string) => Number(statusOf(email).sub2apiAccountIds?.split(',')[0])
+
+    it('计划稍后出现：等到计划后只触发一次', async () => {
+      runnerWith(1000)
+      add('alice@example.com')
+      await run()
+      const id = accountId('alice@example.com')
+      fake.qualityPlans.push({ id: 71, account_id: id, enabled: true, pelican_config: quality })
+      await runner.whenQualityIdle()
+      expect(fake.qualityRuns).toEqual([71])
+      expect(events.some((e) => e.type === 'log' && e.message.includes('已触发降智检测'))).toBe(true)
+    })
+
+    it('超时仍没有计划：不触发，导入结果不变', async () => {
+      runnerWith(50)
+      add('alice@example.com')
+      await run()
+      await runner.whenQualityIdle()
+      expect(fake.qualityRuns).toEqual([])
+      expect(statusOf('alice@example.com').status).toBe('imported')
+      expect(events.some((e) => e.type === 'log' && e.message.includes('没有质量计划'))).toBe(true)
+    })
+
+    it('只触发该账号自己的启用计划', async () => {
+      runnerWith(1000)
+      fake.qualityPlans.push(
+        { id: 80, account_id: 999, enabled: true, pelican_config: quality },
+        { id: 81, account_id: 1, enabled: false, pelican_config: quality },
+      )
+      add('alice@example.com')
+      await run()
+      const id = accountId('alice@example.com')
+      fake.qualityPlans.push({ id: 82, account_id: id, enabled: true, pelican_config: quality })
+      await runner.whenQualityIdle()
+      expect(fake.qualityRuns).toEqual([82])
+    })
+
+    it('qualityWaitMs 未配置时不触发', async () => {
+      runnerWith(undefined)
+      add('alice@example.com')
+      await run()
+      fake.qualityPlans.push({ id: 71, account_id: accountId('alice@example.com'), enabled: true, pelican_config: quality })
+      await runner.whenQualityIdle()
+      expect(fake.qualityRuns).toEqual([])
+    })
+  })
+
   describe('导入失败与重试', () => {
     it('sub2api 明确拒绝时置 import_failed 并保留暂存结果；再次运行只重试导入，不重复授权', async () => {
       add('alice@example.com')
@@ -314,6 +367,29 @@ describe('JobRunner', () => {
       add('dave@example.com')
       await run()
       expect(fake.accounts.map((a) => a.proxy_id)).toEqual([1, 2, 1])
+    })
+
+    it('按请求分散：新账号先绑定第一个代理，登记凭证运营之后再写入多代理，只对新建账号生效', async () => {
+      await settings.save({ proxyMode: 'request', proxyIds: ['1', '2'] })
+      add('alice@example.com')
+      await run()
+      const alice = fake.accounts.find((a) => a.name === 'alice@example.com')
+      expect(alice?.proxy_id).toBe(1)
+      const bulk = fake.bulkUpdates.filter((b) => b.extra)
+      expect(bulk).toEqual([
+        { account_ids: [alice?.id], extra: { openai_proxy_mode: 'request', openai_proxy_ids: [1, 2] } },
+      ])
+      expect(fake.credentialOps).toHaveLength(1)
+      expect(statusOf('alice@example.com').status).toBe('imported')
+    })
+
+    it('按请求分散：启用的代理不足 2 个时，导入前就失败并说明原因，不创建账号', async () => {
+      await settings.save({ proxyMode: 'request', proxyIds: ['1', '3'] }) // 3 已停用
+      add('alice@example.com')
+      await run()
+      expect(statusOf('alice@example.com')).toMatchObject({ status: 'import_failed' })
+      expect(statusOf('alice@example.com').error).toContain('至少 2 个启用的代理')
+      expect(fake.accounts.filter((a) => a.name === 'alice@example.com')).toHaveLength(0)
     })
 
     it('固定代理模式；没有可用代理时导入失败并给出原因', async () => {

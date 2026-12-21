@@ -45,7 +45,7 @@ export interface FakeSub2api {
   /** 每次 PUT /accounts/:id 的 id 与请求体 */
   updates: { id: number; body: Record<string, unknown> }[]
   /** 每次 bulk-update 的请求体 */
-  bulkUpdates: { account_ids: number[]; proxy_id?: number; credentials?: Record<string, unknown> }[]
+  bulkUpdates: { account_ids: number[]; proxy_id?: number; credentials?: Record<string, unknown>; extra?: Record<string, unknown> }[]
   /** 上游模型同步返回的模型；设为 null 时同步返回 502 */
   upstreamModels: string[] | null
   /** 每次 POST /account-ops/token-guard-v2/accounts 的请求体 */
@@ -61,7 +61,9 @@ export interface FakeSub2api {
   /** POST /accounts/performance 返回的性能汇总，按账号 ID；缺省为无采样 */
   performance: Record<number, { degradation_percent?: number | null; quality_samples?: number; paused?: boolean; [k: string]: unknown }>
   /** GET /account-quality-plans 返回的计划 */
-  qualityPlans: { account_id: number; enabled: boolean }[]
+  qualityPlans: { id?: number; account_id: number; enabled: boolean; pelican_config?: { quality?: unknown } }[]
+  /** POST /account-quality-plans/:id/run 触发过的计划 ID */
+  qualityRuns: number[]
   /** 设为 true 时 /accounts/performance 返回 503 */
   failPerformance: boolean
   /**
@@ -137,6 +139,7 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
     deleteErrorIds: [],
     performance: {},
     qualityPlans: [],
+    qualityRuns: [],
     failPerformance: false,
     nextImport: 'ok',
     registerOnUnknown: false,
@@ -194,6 +197,11 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
       // 真实接口直接返回数组，没有信封
       send(200, state.qualityPlans)
       return
+    }
+    const run = path.match(/^\/account-quality-plans\/(\d+)\/run$/)
+    if (run && req.method === 'POST') {
+      state.qualityRuns.push(Number(run[1]))
+      return send(200, { message: 'queued' }) // 真实接口返回裸 JSON
     }
     if (req.method === 'GET' && path === '/groups/all') {
       return ok([
@@ -288,7 +296,7 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
     }
     if (req.method === 'POST' && path === '/accounts/bulk-update') {
       void readBody(req).then((body) => {
-        const b = body as { account_ids: number[]; proxy_id?: number; credentials?: Record<string, unknown> }
+        const b = body as { account_ids: number[]; proxy_id?: number; credentials?: Record<string, unknown>; extra?: Record<string, unknown> }
         state.bulkUpdates.push(b)
         for (const a of accounts) {
           if (!b.account_ids.includes(a.id)) continue

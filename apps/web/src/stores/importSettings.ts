@@ -12,7 +12,7 @@ export const importSettingsState = reactive({
 })
 
 const MODE_LABEL: Record<ImportSettings['proxyMode'], string> = {
-  none: '不指定', fixed: '固定一个', rotate: '轮换', least_used: '最少使用',
+  none: '不指定', fixed: '固定一个', rotate: '轮换', least_used: '最少使用', request: '按请求分散',
 }
 
 export function describeSettings(s: ImportSettings | null): string {

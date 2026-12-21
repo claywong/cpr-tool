@@ -26,6 +26,7 @@ describe('normalizeSettings', () => {
     [{ concurrencyLimit: 0 }, 'concurrencyLimit'],
     [{ proxyMode: 'x' }, 'proxyMode'],
     [{ proxyMode: 'fixed', proxyIds: [] }, '恰好选择 1 个'],
+    [{ proxyMode: 'request', proxyIds: ['1'] }, '至少选择 2 个'],
     [{ groupIds: 'g' }, 'groupIds'],
     [{ cleanupFree: 'yes' }, 'cleanupFree'],
     [{ registerCredentialOps: 1 }, 'registerCredentialOps'],

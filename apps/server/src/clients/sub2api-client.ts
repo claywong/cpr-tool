@@ -404,6 +404,26 @@ export class Sub2apiClient {
   }
 
   /**
+   * 把账号设为「按请求分散」出口：同一账号的不同逻辑请求走所选代理中在途请求较少的一个。
+   * 只对 OpenAI OAuth 账号有效；代理必须启用且未过期。批量接口部分失败也返回 HTTP 200，所以要读 failed。
+   */
+  async setRequestProxies(accountIds: string[], proxyIds: string[]): Promise<void> {
+    if (accountIds.length === 0) return
+    const body = await this.mustCall('/accounts/bulk-update', '设置按请求分散代理', {
+      method: 'POST',
+      body: JSON.stringify({
+        account_ids: accountIds.map(Number),
+        extra: { openai_proxy_mode: 'request', openai_proxy_ids: proxyIds.map(Number) },
+      }),
+    })
+    const data = (body.data ?? {}) as { failed?: number; results?: { account_id?: number; success?: boolean; error?: string }[] }
+    if ((data.failed ?? 0) > 0) {
+      const why = (data.results ?? []).filter((r) => r.success === false).map((r) => `${r.account_id}：${r.error ?? '原因未返回'}`).join('；')
+      throw new Error(`设置按请求分散代理失败：${scrub(why)}`)
+    }
+  }
+
+  /**
    * 向上游查询账号支持的全部模型（等同管理后台的「同步上游支持的模型」）。
    * 上游没有返回模型列表，或返回的是配置兜底值时抛出异常。
    */
@@ -536,6 +556,30 @@ export class Sub2apiClient {
     const ack = await this.mustCall('/account-quality-plans/' + plan + '/run', '触发检测', { method: 'POST' })
     if (ack.message !== 'queued') throw Error('检测未入队')
     return { plan, baseline }
+  }
+
+  /**
+   * 等账号的质量计划出现后，立即触发一次检测，返回触发的计划数。
+   * 计划由 sub2api 的检测模板每分钟同步创建，首次检测要等 cron 的下一个时间点，所以这里主动触发。
+   * 只触发账号已有的计划，不创建计划；等待超时没有计划时返回 0。
+   */
+  async runQualityWhenPlanned(account: string, opts: { waitMs: number; pollMs: number }): Promise<number> {
+    const deadline = Date.now() + opts.waitMs
+    for (;;) {
+      const mine = (await this.qualityPlans().catch(() => [])).filter(
+        (p) => p.enabled && String(p.account_id) === account && p.pelican_config?.quality,
+      )
+      if (mine.length > 0) {
+        let queued = 0
+        for (const p of mine) {
+          const ack = await this.mustCall('/account-quality-plans/' + p.id + '/run', '触发检测', { method: 'POST' })
+          if (ack.message === 'queued') queued++
+        }
+        return queued
+      }
+      if (Date.now() + opts.pollMs > deadline) return 0
+      await new Promise((r) => setTimeout(r, opts.pollMs).unref())
+    }
   }
 
   async qualityResult(account: string, check: { plan: number; baseline: number }): Promise<'pending' | 'pass' | 'fail'> {

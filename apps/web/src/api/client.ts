@@ -82,7 +82,7 @@ export interface Sub2apiAccount {
 
 export interface PageMeta { page: number; pageSize: number; total: number; totalPages: number }
 
-export type ProxyMode = 'none' | 'fixed' | 'rotate' | 'least_used'
+export type ProxyMode = 'none' | 'fixed' | 'rotate' | 'least_used' | 'request'
 export interface ImportSettings {
   groupIds: string[]
   concurrencyLimit: number | null

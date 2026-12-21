@@ -22,6 +22,10 @@ const MODES: { value: ProxyMode; label: string; hint: string }[] = [
   { value: 'fixed', label: '固定一个', hint: '所有账号绑定同一个代理' },
   { value: 'rotate', label: '轮换', hint: '在所选代理间按顺序循环；不选则在全部启用代理间轮换' },
   { value: 'least_used', label: '最少使用', hint: '每次选启用且已绑定账号数最少的代理（从所选里选，不选则从全部启用代理里选）' },
+  {
+    value: 'request', label: '按请求分散',
+    hint: '每个新账号可用所选的全部代理（至少 2 个），不同请求走在途较少的代理。仅对 OpenAI OAuth 账号有效。同账号多 IP 可能增加异常验证和限流风险',
+  },
 ]
 
 const shownProxies = computed(() => {
