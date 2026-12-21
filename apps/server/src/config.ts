@@ -1,6 +1,7 @@
 import { config as loadDotenv } from 'dotenv'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { assertProxyUrl } from './lib/proxy-fetch'
 
 /**
  * 应用配置。
@@ -24,7 +25,16 @@ export interface AppConfig {
   headless: boolean
   dbPath: string
   publicDir: string
-  restock?: { appId?: string; secret?: string; openId?: string; email?: string; contact?: string; queryPassword?: string }
+  restock?: {
+    appId?: string
+    secret?: string
+    openId?: string
+    email?: string
+    contact?: string
+    queryPassword?: string
+    /** 店铺请求使用的 HTTP 代理。店铺 CDN 会拦截部分机房出口，需要时用它换出口。 */
+    shopProxy?: string
+  }
 }
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
@@ -44,6 +54,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const secretRaw = need('TOOL_SECRET')
   if (missing.length > 0) {
     throw new ConfigError(`缺少必填配置：${missing.join('、')}（请检查 .env）`)
+  }
+  const shopProxy = env.SHOP_PROXY?.trim()
+  if (shopProxy) {
+    try {
+      assertProxyUrl(shopProxy)
+    } catch (e) {
+      throw new ConfigError((e as Error).message)
+    }
   }
   const toolSecret = Buffer.from(secretRaw, 'base64')
   if (toolSecret.length !== 32) {
@@ -65,6 +83,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dbPath: env.DB_PATH?.trim() || resolve(rootDir, 'data/cpr-tool.db'),
     restock: {
       queryPassword: env.RESTOCK_QUERY_PASSWORD,
+      shopProxy: shopProxy || undefined,
       appId: env.RESTOCK_FEISHU_APP_ID?.trim(), secret: env.RESTOCK_FEISHU_APP_SECRET?.trim(),
       email: env.RESTOCK_FEISHU_EMAIL?.trim(), openId: env.RESTOCK_FEISHU_OPEN_ID?.trim(), contact: env.RESTOCK_CONTACT?.trim(),
     },

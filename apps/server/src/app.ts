@@ -19,6 +19,7 @@ import { registerGuardApi } from './routes/guard'
 import { GuardService } from './services/guard'
 import { ImportSettingsService } from './services/import-settings'
 import { JobRunner } from './services/job-runner'
+import { proxiedFetch } from './lib/proxy-fetch'
 import { OpsBoardService } from './services/ops-board'
 
 /**
@@ -95,8 +96,10 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
 
   registerApi(app, { repo, sub2api: client, runner, importSettings })
   const logs = new LogBuffer()
+  const shopProxy = config.restock?.shopProxy
+  if (shopProxy) app.log.info({ module: 'shop' }, '店铺请求经 SHOP_PROXY 代理出站')
   const shop = new Shop(
-    fetch,
+    shopProxy ? proxiedFetch(shopProxy) : fetch,
     1000,
     config.restock?.queryPassword,
     config.restock?.contact,

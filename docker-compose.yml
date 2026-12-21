@@ -4,6 +4,9 @@ services:
     ports:
       - "127.0.0.1:3210:3210"
     env_file: .env
+    # 容器访问宿主机（例如 SHOP_PROXY=http://host.docker.internal:18890 指向宿主机上的代理隧道）
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - cpr-tool-data:/data
     restart: unless-stopped
