@@ -21,6 +21,16 @@ describe('parseReloginStream', () => {
     const bad = JSON.stringify({ type: 'result', payload: { status: 'failed', message: '密码验证失败', stage: 'password', detail: '被拒绝' } })
     expect(parseReloginStream(`${progress}\n${bad}`)).toEqual({ ok: false, reason: '密码验证失败：被拒绝（阶段：password）' })
   })
+  it('失败结果缺少 message：依次取 error_code、步骤事件，再退回字段清单，不得只写「登录失败」', () => {
+    const fail = (payload: object) => parseReloginStream(JSON.stringify({ type: 'result', payload }))
+    expect(fail({ status: 'failed', error_code: 'proxy_blocked' })).toEqual({ ok: false, reason: 'proxy_blocked' })
+    expect(fail({ status: 'failed', events: [{ message: '输入密码' }, { message: '页面要求验证' }] })).toEqual({
+      ok: false, reason: '最后一步：页面要求验证',
+    })
+    expect(fail({ status: 'failed', events: [] })).toEqual({
+      ok: false, reason: '登录失败（站点没有返回错误信息，状态 failed，响应字段 status,events）',
+    })
+  })
   it('没有 result 或内容不是 JSON：返回 null', () => {
     expect(parseReloginStream('')).toBeNull()
     expect(parseReloginStream('not json\n{"type":"progress"}')).toBeNull()

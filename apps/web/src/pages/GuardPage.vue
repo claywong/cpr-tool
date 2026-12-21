@@ -103,7 +103,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
         </n-radio-group>
       </n-space>
       <n-space align="center" :size="20">
-        <label>检查间隔（分钟）<n-input-number v-model:value="draft.intervalMinutes" :min="5" :max="1440" style="width: 120px" /></label>
+        <label>检查间隔（分钟）<n-input-number v-model:value="draft.intervalMinutes" :min="1" :max="1440" style="width: 120px" /></label>
         <label>每轮最多（个）<n-input-number v-model:value="draft.perRoundLimit" :min="1" :max="20" style="width: 110px" /></label>
         <label>每天最多（次）<n-input-number v-model:value="draft.dailyLimit" :min="1" :max="200" style="width: 110px" /></label>
       </n-space>

@@ -95,7 +95,7 @@ export function normalizeGuardSettings(input: unknown): GuardSettings {
   return {
     enabled: m.enabled,
     mode: m.mode,
-    intervalMinutes: int(m.intervalMinutes, 'intervalMinutes', 5, 1440),
+    intervalMinutes: int(m.intervalMinutes, 'intervalMinutes', 1, 1440),
     perRoundLimit: int(m.perRoundLimit, 'perRoundLimit', 1, 20),
     dailyLimit: int(m.dailyLimit, 'dailyLimit', 1, 200),
     reasons: [...new Set(m.reasons as string[])],
@@ -246,6 +246,35 @@ export class GuardService {
     }
     if (st?.nextAllowedAt && new Date(st.nextAllowedAt) > at) return mk('cooldown', `冷却到 ${formatCst(st.nextAllowedAt)}（东八区）`, hit.id)
     return mk('would_reimport', '满足条件', hit.id)
+  }
+
+  /**
+   * 守护正在或即将处理的 sub2api 账号 ID，补货把它们当作“恢复中”，不算缺口。只读，不触发守护。
+   * 账号必须是 error、原因在自动处理名单内、本地有凭据，并且满足以下任一条件：
+   * - 守护还没有尝试过它（尝试次数为 0）；
+   * - 重新导入任务正在运行。
+   * 守护已尝试过、任务结束后仍是 error 的账号，视为失败，不在其中。
+   * 守护未启用、为干跑、已达每日上限，或超过 2 个检查间隔（至少 5 分钟）没有检查时，返回空集合。
+   */
+  recoverable(accounts: Sub2apiAccount[]): Set<string> {
+    const s = this.getSettings()
+    const none = new Set<string>()
+    if (!s.enabled || s.mode !== 'auto') return none
+    const at = this.now()
+    const dayAgo = new Date(at.getTime() - 86_400_000).toISOString()
+    if (this.repo.countGuardEventsSince('trigger', dayAgo) >= s.dailyLimit) return none
+    const last = this.status().lastTickAt
+    if (last && at.getTime() - Date.parse(last) > Math.max(2 * s.intervalMinutes, 5) * 60_000) return none
+    const errors = accounts.filter((a) => a.status === 'error')
+    const local = this.repo.findByEmails(errors.flatMap((a) => (a.email ? [a.email] : [])))
+    const busy = this.runner.currentJobId() !== null
+    const out = new Set<string>()
+    for (const a of errors) {
+      const c = this.decide(a, s, local, at)
+      if (c.localAccountId === null || !['would_reimport', 'cooldown'].includes(c.decision)) continue
+      if (busy || (this.repo.getGuardState(c.localAccountId)?.attempts ?? 0) === 0) out.add(a.id)
+    }
+    return out
   }
 
   /** sub2api 中已恢复正常的邮箱（其全部账号都不是 error），清除守护状态，下次出问题重新计数。 */

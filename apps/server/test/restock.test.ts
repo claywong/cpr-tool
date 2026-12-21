@@ -4,7 +4,7 @@ import { loadConfig } from '../src/config'
 import { LogBuffer } from '../src/lib/log'
 import { CheckoutError, defaultShops, parseShopUrl, warrantyMinutes, Shop } from '../src/clients/ldxp-shop'
 import { Feishu } from '../src/clients/feishu'
-import { Restock, withPicks, type Settings } from '../src/services/restock'
+import { Restock, carRank, kickMinutes, weeklyExhausted, withPicks, type Settings } from '../src/services/restock'
 import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
 import { stubAuthSite } from './fake-auth-site'
 import { Sub2apiClient } from '../src/clients/sub2api-client'
@@ -622,6 +622,34 @@ describe('多店铺优先级', () => {
     await service.tick()
     expect(shop.buy).toHaveBeenLastCalledWith(expect.objectContaining({ shop: 'TomAI' }), 1, 'me@example.org', expect.anything())
   })
+
+  it('同一店铺内按 头车、二车、三车、未标车次 排序，再比价格', async () => {
+    const car = (key: string, title: string, price: number) => ({ ...product, key, title: title + ' ' + row.name, price })
+    expect(carRank('头车 Team')).toBe(0)
+    expect(carRank('二车 Team')).toBe(1)
+    expect(carRank('三车 Team')).toBe(2)
+    expect(carRank('Team')).toBe(3)
+    expect([kickMinutes('首登 30分钟后踢'), kickMinutes('2小时后踢'), kickMinutes('1天后踢'), kickMinutes('半小时后踢')]).toEqual([30, 120, 1440, 30])
+    expect([kickMinutes('不踢'), kickMinutes('长效号')]).toEqual([Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER])
+    expect([kickMinutes('会踢'), kickMinutes('Team')]).toEqual([0, -1])
+    shop.catalog.mockResolvedValueOnce([car('plain', '', 5000), car('third', '三车', 5500), car('second', '二车', 6000), car('first', '头车', 7000)])
+    expect((await service.scan()).map((p) => p.key)).toEqual(['first', 'second', 'third', 'plain'])
+    shop.catalog.mockResolvedValueOnce([car('b', '头车', 7000), car('a', '头车', 6500), { ...car('tom', '头车', 1000), shop: 'TomAI', priority: 1 }])
+    expect((await service.scan()).map((p) => p.key)).toEqual(['a', 'b', 'tom'])
+    shop.catalog.mockResolvedValueOnce([
+      { ...product, key: 'cheap', price: 5000, minutes: 60 },
+      { ...product, key: 'long', price: 7000, minutes: 120 },
+    ])
+    expect((await service.scan()).map((p) => p.key)).toEqual(['long', 'cheap'])
+    const kick = (key: string, title: string, price: number) => ({ ...product, key, title, price })
+    shop.catalog.mockResolvedValueOnce([
+      kick('none', 'Team 5x 质保1小时降智', 5000),
+      kick('k30', 'Team 5x 质保1小时降智 首登30分钟后踢', 5000),
+      kick('k2h', 'Team 5x 质保1小时降智 首登2小时后踢', 6000),
+      kick('keep', 'Team 5x 质保1小时降智 长效', 9000),
+    ])
+    expect((await service.scan()).map((p) => p.key)).toEqual(['keep', 'k2h', 'k30', 'none'])
+  })
 })
 
 it('店铺 403 时，新订单保持等待付款并自动重试，不立刻转人工核对', async () => {
@@ -816,6 +844,44 @@ it('目标并发按可用账号上限求和，缺口向上取整，同价优先�
   await service.tick()
   expect(service.view().decisions['2'].available).toBe(70)
   expect(service.view().orders[0]).toMatchObject({ key: 'winner', quantity: 3 })
+})
+it('7 天用量达到 95% 的账号已被调度器暂停，不计入并发并触发补货', async () => {
+  capacityRule(171, true)
+  const future = new Date(Date.now() + 3 * 86400_000).toISOString()
+  const usage = (percent: number, resetAt: string | null) => ({ fiveHour: null, sevenDay: { percent, resetAt }, updatedAt: new Date().toISOString() })
+  const listed = (u: ReturnType<typeof usage>) => [{ id: '1', usage: u }] as unknown as Awaited<ReturnType<typeof client.listAllAccounts>>
+  const list = vi.spyOn(client, 'listAllAccounts')
+  const rule = { ...cfg.rules[0], limit: 4, targetConcurrency: 171, excludeDegraded: true }
+  list.mockResolvedValue(listed(usage(94.9, future)))
+  expect((await service.preview(rule, 500)).available).toBe(70)
+  list.mockResolvedValue(listed(usage(95, future)))
+  const hit = await service.preview(rule, 500)
+  expect(hit.available).toBe(0)
+  expect(hit.message).toContain('1 个账号 7 天用量 ≥95%，已排除')
+  list.mockResolvedValue(listed(usage(99, new Date(Date.now() - 1000).toISOString())))
+  expect((await service.preview(rule, 500)).available).toBe(70)
+})
+it('weeklyExhausted：窗口已重置或快照过期且无未来重置时不算耗尽', () => {
+  const now = Date.parse('2026-12-21T00:00:00Z')
+  const u = (percent: number, resetAt: string | null, updatedAt: string | null) => ({ fiveHour: null, sevenDay: { percent, resetAt }, updatedAt })
+  expect(weeklyExhausted(null, now)).toBe(false)
+  expect(weeklyExhausted(u(96, null, '2026-12-20T23:00:00Z'), now)).toBe(true)
+  expect(weeklyExhausted(u(96, null, '2026-12-20T21:00:00Z'), now)).toBe(false)
+  expect(weeklyExhausted(u(96, '2026-12-23T00:00:00Z', '2026-12-20T21:00:00Z'), now)).toBe(true)
+  expect(weeklyExhausted(u(96, '2026-12-20T23:59:00Z', '2026-12-20T23:59:00Z'), now)).toBe(false)
+})
+it('凭据失效（401）且守护仍会重试的账号计入并发，守护不再重试后触发补货', async () => {
+  capacityRule(171, true)
+  fake.performance[3] = { quality_samples: 3, degradation_percent: 0 }
+  const rule = { ...cfg.rules[0], limit: 4, targetConcurrency: 171, excludeDegraded: true }
+  let recovering = new Set(['3'])
+  const guarded = new Restock(repo, client, runner, shop, bot, 'me@example.org', undefined, { recoverable: () => recovering })
+  guarded.save(structuredClone({ ...cfg, rules: [rule] }))
+  const waiting = await guarded.preview(rule, 500)
+  expect(waiting.available).toBe(120)
+  expect(waiting.message).toContain('1 个账号凭据失效，守护待恢复，已计入')
+  recovering = new Set()
+  expect((await guarded.preview(rule, 500)).available).toBe(70)
 })
 it('允许降智时计入降智账号，但仍排除暂停、不可用账号和重复记录', async () => {
   capacityRule(120, false)

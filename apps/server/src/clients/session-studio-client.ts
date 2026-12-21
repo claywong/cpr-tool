@@ -84,9 +84,16 @@ export function parseReloginStream(body: string): Outcome | null {
     const p = ev.payload
     if (p.credential && typeof p.credential === 'object') outcome = { ok: true }
     else {
-      const message = String(p.message ?? p.error_code ?? '登录失败')
-      const detail = typeof p.detail === 'string' ? p.detail : ''
-      const stage = typeof p.stage === 'string' ? `（阶段：${p.stage}）` : ''
+      const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
+      // 站点失败结果缺少 message 时，依次取 error_code、error、reason，再取步骤事件里最后一条说明。
+      const last = Array.isArray(p.events)
+        ? (p.events as Record<string, unknown>[]).map((e) => text(e?.message) || text(e?.error_code) || text(e?.detail)).filter(Boolean).pop()
+        : ''
+      const message =
+        text(p.message) || text(p.error_code) || text(p.error) || text(p.reason) || (last ? `最后一步：${last.slice(0, 120)}` : '') ||
+        `登录失败（站点没有返回错误信息，状态 ${text(p.status) || '无'}，响应字段 ${Object.keys(p).join(',') || '无'}）`
+      const detail = text(p.detail)
+      const stage = text(p.stage) ? `（阶段：${text(p.stage)}）` : ''
       outcome = { ok: false, reason: `${message}${detail ? `：${detail}` : ''}${stage}` }
     }
   }

@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { CheckoutError, defaultShops, parseShopUrl, type Product, type Shop, type ShopInfo } from '../clients/ldxp-shop'
 import type { Feishu } from '../clients/feishu'
-import type { Sub2apiClient } from '../clients/sub2api-client'
+import type { AccountUsage, Sub2apiClient } from '../clients/sub2api-client'
 import type { Repository } from '../db/repository'
 import { parseAccountLines } from '../lib/parse-accounts'
 import { errText, noopLog, type Log } from '../lib/log'
 import { list, obj } from '../lib/raw'
+import type { GuardService } from './guard'
 import type { JobRunner } from './job-runner'
 
 export interface Rule {
@@ -159,6 +160,24 @@ function noSamples(perf: Record<string, unknown> | undefined) {
   return perf?.quality_samples === 0 && perf.degradation_percent === null
 }
 
+/** 7 天用量达到此百分比后，Sub2API 调度器暂停账号；补货不再计入它的并发。 */
+export const WEEKLY_PAUSE_PERCENT = 95
+const SNAPSHOT_STALE_MS = 2 * 3600_000
+
+/**
+ * 与 Sub2API 调度器的自动暂停规则一致：窗口已重置时不算耗尽；
+ * 快照超过 2 小时未更新且没有未来的重置时间时，也不算耗尽。
+ */
+export function weeklyExhausted(usage: AccountUsage | null | undefined, now = Date.now()) {
+  const w = usage?.sevenDay
+  if (!w || w.percent < WEEKLY_PAUSE_PERCENT) return false
+  const reset = w.resetAt ? Date.parse(w.resetAt) : NaN
+  const resetPending = Number.isFinite(reset) && reset > now
+  if (Number.isFinite(reset) && !resetPending) return false
+  const updated = usage?.updatedAt ? Date.parse(usage.updatedAt) : NaN
+  return !(Number.isFinite(updated) && now - updated >= SNAPSHOT_STALE_MS && !resetPending)
+}
+
 export function healthy(perf: Record<string, unknown> | undefined) {
   if (perf?.statistics_status && perf.statistics_status !== 'ready') throw Error('质量数据过期')
   if (perf?.paused === true) return false
@@ -197,6 +216,29 @@ export function withPicks(products: Product[], picks: Chosen[]) {
   return { products: [...first, ...products.filter((p) => !first.includes(p))], picked: new Set(first), stale }
 }
 
+/** 车次等级，越小越优先：头车 0，二车 1，三车 2，标题没写车次 3。 */
+export function carRank(title: string) {
+  const i = ['头车', '二车', '三车'].findIndex((k) => title.includes(k))
+  return i < 0 ? 3 : i
+}
+
+/**
+ * 踢号时间（分钟），越大越优先：标题写「不踢」或「长效」得最大值，
+ * 写「N 分钟/小时/天后踢」得 N 对应的分钟数，写了「踢」但没写时间得 0，没写踢号信息得 -1。
+ */
+export function kickMinutes(title: string) {
+  const s = title.normalize('NFKC').toLowerCase().replace(/\s/g, '')
+  if (/不(?:会|被)?踢|长效/.test(s)) return Number.MAX_SAFE_INTEGER
+  if (!s.includes('踢')) return -1
+  const m = s.match(/(半个?小时|一小时|两小时|\d+(?:\.\d+)?)(小时|h|分钟|min|分|天|日)?后?踢/)
+  if (!m) return 0
+  if (m[1].startsWith('半')) return 30
+  if (m[1] === '一小时') return 60
+  if (m[1] === '两小时') return 120
+  const unit = m[2] ?? ''
+  return Math.floor(parseFloat(m[1]) * (/小时|h/.test(unit) ? 60 : /天|日/.test(unit) ? 1440 : 1))
+}
+
 type ShopPort = Pick<Shop, 'catalog' | 'prepare' | 'buy' | 'delivery' | 'inspect'>
 type Bot = Pick<Feishu, 'send' | 'ready'>
 export class Restock {
@@ -216,6 +258,7 @@ export class Restock {
     private bot: Bot,
     private contact: string,
     private log: Log = noopLog,
+    private guard?: Pick<GuardService, 'recoverable'>,
   ) {}
   private lastNote = new Map<string, string>()
   private lastDelivery = new Map<string, string>()
@@ -281,7 +324,14 @@ export class Restock {
 
   async scan() {
     const products = (await this.shop.catalog(this.activeShops())).sort(
-      (a, b) => a.priority - b.priority || a.price - b.price || b.minutes - a.minutes || b.stock - a.stock || a.key.localeCompare(b.key),
+      (a, b) =>
+        a.priority - b.priority ||
+        carRank(a.title) - carRank(b.title) ||
+        b.minutes - a.minutes ||
+        kickMinutes(b.title) - kickMinutes(a.title) ||
+        a.price - b.price ||
+        b.stock - a.stock ||
+        a.key.localeCompare(b.key),
     )
     this.products = products.filter((p) => /team/i.test(p.title))
     this.lastScan = Date.now()
@@ -653,7 +703,19 @@ export class Restock {
       rows.some((a) => !a.account_id || typeof a.is_available !== 'boolean')
     )
       throw Error('监控数据不完整')
-    const ids = rows.filter((a) => a.is_available === true).map((a) => String(a.account_id))
+    // is_available 不含用量，也不含凭据失效（401）。账号 401 后进入 error，守护最多 15 分钟后才重新导入。
+    // 守护仍会重试的账号，按“恢复中”计入；7 天用量达到阈值的账号已被调度器暂停，必须另行排除。
+    const all = rows.length ? await this.client.listAllAccounts() : []
+    const usage = new Map(all.map((a) => [a.id, a.usage]))
+    const recovering = this.guard?.recoverable(all) ?? new Set<string>()
+    const open = rows
+      .filter((a) => a.is_available === true || recovering.has(String(a.account_id)))
+      .map((a) => String(a.account_id))
+    const ids = open.filter((id) => !weeklyExhausted(usage.get(id)))
+    const awaiting = ids.filter((id) => recovering.has(id)).length
+    const exhaustedNote =
+      (open.length > ids.length ? ' · ' + (open.length - ids.length) + ' 个账号 7 天用量 ≥' + WEEKLY_PAUSE_PERCENT + '%，已排除' : '') +
+      (awaiting ? ' · ' + awaiting + ' 个账号凭据失效，守护待恢复，已计入' : '')
     let perf = await this.client.getAccountPerformance(ids)
     // Sub2API 在首次返回 stale/pending 时异步刷新统计。仅重读一次，仍过期则按原规则暂停。
     if (
@@ -674,8 +736,9 @@ export class Restock {
     })
     const unsampled = rule.excludeDegraded === false ? [] : usable.filter((id) => noSamples(perf.get(id)))
     const sampleNote = unsampled.length ? ' · ' + unsampled.length + ' 个账号无质检样本' : ''
+    const withNotes = (note: string) => note + exhaustedNote
     if (rule.targetConcurrency == null)
-      return { name: found.name, available: usable.length, qualityNote: sampleNote ? sampleNote + '，已计入' : '' }
+      return { name: found.name, available: usable.length, qualityNote: withNotes(sampleNote ? sampleNote + '，已计入' : '') }
     const load = obj(await this.client.getOps('concurrency?platform=openai&group_id=' + group))
     const accounts = list(load.account)
     const byId = new Map(accounts.map((a) => [String(a.account_id), a]))
@@ -698,7 +761,7 @@ export class Restock {
     )
       throw Error('并发数据不完整')
     const capacity = (members: string[]) => members.reduce((sum, id) => sum + Number(byId.get(id)?.max_capacity), 0)
-    const qualityNote = sampleNote ? sampleNote + '，计入 ' + capacity(unsampled) + ' 并发' : ''
+    const qualityNote = withNotes(sampleNote ? sampleNote + '，计入 ' + capacity(unsampled) + ' 并发' : '')
     return { name: found.name, available: capacity(usable), qualityNote }
   }
 

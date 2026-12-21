@@ -59,6 +59,37 @@ describe('守护', () => {
     expect(built.repo.listGuardEvents().map((e) => e.kind)).toContain('would_reimport')
   })
 
+  it('recoverable：只有守护尚未尝试、或任务正在运行的账号算恢复中', async () => {
+    addLocal('a@example.com', 'gone@example.com', 'banned@example.com')
+    broken('a@example.com')
+    broken('gone@example.com')
+    broken('nolocal@example.com')
+    broken('banned@example.com', 'account_deactivated')
+    const id = (e: string) => String(fake.accounts.find((a) => a.credentials.email === e)!.id)
+    const list = () => built.guard.recoverable(fake.accounts.map((a) => ({
+      id: String(a.id), email: String(a.credentials.email), status: a.status,
+      errorReason: /deactivated/.test(a.error_message ?? '') ? 'account_banned' : 'credential_invalid',
+    }) as never))
+    expect(list().size).toBe(0) // 守护未启用
+    enable('dry_run')
+    expect(list().size).toBe(0) // 干跑不会恢复
+    await built.guard.tick() // 记录检查时间，干跑不触发任务
+    enable('auto')
+    expect([...list()].sort()).toEqual([id('a@example.com'), id('gone@example.com')].sort()) // 尚未尝试
+    const gone = built.repo.findByEmails(['gone@example.com']).get('gone@example.com')!
+    built.repo.saveGuardState({ accountId: gone.id, attempts: 1, nextAllowedAt: '2026-12-02T10:30:00.000Z', paused: false, lastAlertReason: null })
+    expect([...list()]).toEqual([id('a@example.com')]) // 已尝试过仍是 error：视为失败
+    const busy = vi.spyOn(built.runner, 'currentJobId').mockReturnValue(7)
+    expect([...list()].sort()).toEqual([id('a@example.com'), id('gone@example.com')].sort()) // 任务运行中
+    busy.mockRestore()
+    clock = new Date(clock.getTime() + 31 * 60_000)
+    expect(list().size).toBe(0) // 超过 2 个检查间隔没有检查
+    clock = new Date(clock.getTime() - 31 * 60_000)
+    enable('auto', { dailyLimit: 1 })
+    built.repo.addGuardEvent('trigger', 'x@example.com', null, '已用满每日上限')
+    expect(list().size).toBe(0) // 每日上限已满
+  })
+
   it('检查完成日志：启动后第一次和 error 数量变化时记录，无变化不记录；摘要落库', async () => {
     const checks = () => built.repo.listGuardEvents().filter((e) => e.kind === 'check')
     fake.seed('a@example.com')
@@ -106,7 +137,8 @@ describe('守护', () => {
     expect(() => enable('auto')).not.toThrow()
     expect(() => built.guard.saveSettings({ reasons: ['account_banned'] })).toThrow(GuardSettingsError)
     expect(() => built.guard.saveSettings({ reasons: ['account_banned'] })).toThrow('不允许自动重新导入')
-    expect(() => built.guard.saveSettings({ intervalMinutes: 1 })).toThrow('intervalMinutes')
+    expect(() => built.guard.saveSettings({ intervalMinutes: 0 })).toThrow('intervalMinutes')
+    expect(() => built.guard.saveSettings({ intervalMinutes: 1 })).not.toThrow()
   })
 
   it('自动模式：触发重新导入，冷却期内不重复，第 3 次后放弃', async () => {
