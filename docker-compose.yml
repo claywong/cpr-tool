@@ -4,12 +4,19 @@ services:
     ports:
       - "127.0.0.1:3210:3210"
     env_file: .env
-    # 容器访问宿主机（例如 SHOP_PROXY=http://host.docker.internal:18890 指向宿主机上的代理隧道）
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    # 容器访问宿主机上的代理隧道：SHOP_PROXY=http://172.22.0.1:18890（下方固定的网络网关地址）
+    networks:
+      - default
     volumes:
       - cpr-tool-data:/data
     restart: unless-stopped
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.22.0.0/16
+          gateway: 172.22.0.1
 
 volumes:
   cpr-tool-data:
