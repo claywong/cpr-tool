@@ -76,6 +76,7 @@ interface Order {
   message: string
   notified: boolean
   minutes: number
+  canRecheck: boolean
 }
 interface Status {
   settings: Settings
@@ -545,11 +546,11 @@ onBeforeUnmount(() => window.clearInterval(timer))
                     >核对并付款</n-button
                   >
                   <n-button
-                    v-if="o.state === 'review' && o.trade && /人工验证|导入、分组核对/.test(o.message)"
+                    v-if="o.canRecheck || (o.state === 'review' && o.trade && o.message.includes('导入、分组核对'))"
                     type="primary"
                     :disabled="busy || info.busy"
                     @click="act('/orders/' + o.id + '/resume')"
-                    >{{ o.message.includes('人工验证') ? '已付款，恢复自动取货' : '重新核对导入并质检' }}</n-button
+                    >{{ o.canRecheck ? '自动核查' : '重新核对导入并质检' }}</n-button
                   >
                   <n-button
                     v-if="['waiting', 'review'].includes(o.state)"

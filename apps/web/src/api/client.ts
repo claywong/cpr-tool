@@ -17,6 +17,8 @@ export interface Account {
   priceCents: number | null
   /** 理论过期时间，ISO 8601（UTC） */
   expiresAt: string | null
+  /** 采购订单号；手工导入的账号为空 */
+  orderNo: string | null
   updatedAt: string
 }
 

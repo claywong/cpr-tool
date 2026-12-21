@@ -11,6 +11,16 @@ describe('parseAccountLines', () => {
     expect(r.accounts.map((a) => a.email)).toEqual(['a@example.com', 'b@example.com'])
     expect(r.skipped).toEqual([])
   })
+  it('只取前三段，之后的内容（如接码链接）丢弃；不足三段仍然跳过', () => {
+    const r = parseAccountLines(
+      'a@example.com----p----S----https://free.5x.team/api/free/pickup/icloud/inbox/abc\nb@example.com----p----S----extra----more\nc@example.com----p',
+    )
+    expect(r.accounts).toEqual([
+      { email: 'a@example.com', password: 'p', mfaSecret: 'S' },
+      { email: 'b@example.com', password: 'p', mfaSecret: 'S' },
+    ])
+    expect(r.skipped.map((s) => s.line)).toEqual([3])
+  })
   it('跳过格式错误、空字段、重复邮箱，且原因不含机密', () => {
     const r = parseAccountLines('bad line\nx@example.com----p----\nnot-email----p----s\na@example.com----p----s\nA@example.com----p----s')
     expect(r.accounts).toHaveLength(1)

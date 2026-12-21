@@ -414,7 +414,7 @@ describe('取货会话', () => {
   const reply = (data: unknown, cookie = '') =>
     new Response(JSON.stringify({ code: 1, msg: 'success', data }), cookie ? { headers: { 'Set-Cookie': cookie } } : {})
   const order = { trade: 't1', password: 'pw', key: 'abc', quantity: 1, amount: 7200 }
-  function shop(solver: (img: Buffer) => Promise<string>, blocked = false) {
+  function shop(solver: (img: Buffer) => Promise<string>, blocked = false, store?: any, log?: any) {
     const seen: string[] = []
     const http = vi.fn(async (url: any, init: any) => {
       const data = init.body ? JSON.parse(init.body) : {}
@@ -453,7 +453,7 @@ describe('取货会话', () => {
       }
       throw Error('unexpected path')
     })
-    return { live: new Shop(http as any, 0, 'pw', 'owner@example.org', solver), seen }
+    return { live: new Shop(http as any, 0, 'pw', 'owner@example.org', solver, undefined, log, store), seen }
   }
 
   it('先过验证码并按联系方式查询，再带会话取卡密，验证码错误时重试', async () => {
@@ -465,6 +465,54 @@ describe('取货会话', () => {
     // 会话仍有效时不再识别验证码
     await live.delivery(order)
     expect(solver).toHaveBeenCalledTimes(2)
+  })
+
+  it('会话建立后一直复用，不按时间提前续期', async () => {
+    vi.useFakeTimers()
+    try {
+      const solver = vi.fn().mockResolvedValue('ab12')
+      const { live } = shop(solver)
+      await live.delivery(order)
+      vi.setSystemTime(Date.now() + 3 * 3600000)
+      await live.delivery(order)
+      expect(solver).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('会话保存后，重启也不再请求验证码；会话失效时才重建', async () => {
+    let saved: any = null
+    const store = { load: () => saved, save: (s: any) => (saved = JSON.parse(JSON.stringify(s))) }
+    await shop(vi.fn().mockResolvedValue('ab12'), false, store).live.delivery(order)
+    expect(saved.cookies).toEqual([['sid', 's1']])
+    const again = vi.fn().mockResolvedValue('ab12')
+    const { live, seen } = shop(again, false, store)
+    expect(await live.delivery(order)).toEqual(['a----b----c'])
+    expect(again).not.toHaveBeenCalled()
+    expect(seen).toEqual(['Order/info'])
+    // 保存的 cookie 已失效：店铺要求会话验证，重建一次
+    saved = { ...saved, cookies: [['sid', 'old']] }
+    const stale = vi.fn().mockResolvedValue('ab12')
+    expect(await shop(stale, false, store).live.delivery(order)).toEqual(['a----b----c'])
+    expect(stale).toHaveBeenCalledTimes(1)
+  })
+
+  it('403 冷却保存后，重启仍不请求验证码', async () => {
+    let saved: any = null
+    const store = { load: () => saved, save: (s: any) => (saved = JSON.parse(JSON.stringify(s))) }
+    await expect(shop(vi.fn(), true, store).live.delivery(order)).rejects.toThrow('人工验证')
+    const { live, seen } = shop(vi.fn(), false, store)
+    await expect(live.delivery(order)).rejects.toThrow('冷却')
+    expect(seen).toEqual([])
+  })
+
+  it('403 时记录限流诊断：路径、请求量、验证码次数和限流响应头', async () => {
+    const warn = vi.fn()
+    const { live } = shop(vi.fn(), true, undefined, { info() {}, warn })
+    await expect(live.delivery(order)).rejects.toThrow('人工验证')
+    const call = warn.mock.calls.find((c) => c[1].includes('限流诊断'))
+    expect(call?.[0]).toMatchObject({ path: '/shopApi/Common/captchaStart', requests10m: 1, captchaStarts10m: 1, sessionAgeSeconds: null })
   })
 
   it('识别连续失败后冷却，不再请求验证码', async () => {
@@ -573,6 +621,44 @@ it('因店铺 403 转人工核对的订单可以恢复自动取货，其他人�
   expect(stored().created).toBeGreaterThan(1)
   repo.savePurchase({ ...stored(), state: 'review', message: '订单金额与预期不符，暂停付款' }, true)
   expect(() => service.resume(id)).toThrow('不允许恢复')
+})
+
+it('交付格式异常转人工核对、尚未导入的订单可以恢复取货', async () => {
+  await service.tick()
+  const id = service.view().orders[0].id
+  const stored = () => repo.purchases<any>(true)[0]
+  repo.savePurchase({ ...stored(), state: 'review', message: '交付格式异常或邮箱重复，请核对', created: 1 }, true)
+  service.resume(id)
+  expect(service.view().orders[0]).toMatchObject({ state: 'waiting', notified: true })
+  expect(stored().created).toBeGreaterThan(1)
+})
+
+it('自动核查只适用于可重试的人工核对原因，视图带 canRecheck', async () => {
+  await service.tick()
+  const id = service.view().orders[0].id
+  const stored = () => repo.purchases<any>(true)[0]
+  const can = () => service.view().orders[0].canRecheck
+  for (const message of ['未确认支付或发货，请核对原订单', '付款后发货或导入等待超时，请核对', 'Sub2API 已有同邮箱账号，未覆盖']) {
+    repo.savePurchase({ ...stored(), state: 'review', message, local: [] }, true)
+    expect(can()).toBe(true)
+  }
+  for (const message of ['店铺已关闭订单或退款，请核对', '订单金额与预期不符，暂停付款']) {
+    repo.savePurchase({ ...stored(), state: 'review', message, local: [] }, true)
+    expect(can()).toBe(false)
+    expect(() => service.resume(id)).toThrow('不允许恢复')
+  }
+  repo.savePurchase({ ...stored(), state: 'review', message: '未确认支付或发货，请核对原订单', local: [7] }, true)
+  expect(can()).toBe(false)
+})
+
+it('采购导入的账号带订单号，旧账号可以补订单号且不覆盖已有值', async () => {
+  const ids = repo.addMany([{ email: 'a@example.com', password: 'p', mfaSecret: 's' }], undefined, 'LD1').addedIds
+  const old = repo.addMany([{ email: 'b@example.com', password: 'p', mfaSecret: 's' }]).addedIds
+  expect(repo.getView(ids[0])?.orderNo).toBe('LD1')
+  expect(repo.getView(old[0])?.orderNo).toBeNull()
+  expect(repo.backfillOrderNo([...ids, ...old], 'LD2')).toBe(1)
+  expect(repo.getView(ids[0])?.orderNo).toBe('LD1')
+  expect(repo.getView(old[0])?.orderNo).toBe('LD2')
 })
 
 it('账号已取回但导入核对失败的订单可以恢复核对，不重复通知', async () => {

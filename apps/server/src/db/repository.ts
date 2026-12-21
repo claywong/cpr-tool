@@ -40,6 +40,8 @@ export interface AccountView {
   priceCents: number | null
   /** 理论过期时间，ISO 8601（UTC） */
   expiresAt: string | null
+  /** 采购订单号（店铺订单号）；手工导入的账号为空 */
+  orderNo: string | null
   createdAt: string
   updatedAt: string
 }
@@ -102,6 +104,7 @@ interface AccountRow {
   plan_type: PlanType | null
   price_cents: number | null
   expires_at: string | null
+  order_no: string | null
   created_at: string
   updated_at: string
 }
@@ -119,6 +122,7 @@ const toView = (r: AccountRow): AccountView => ({
   planType: r.plan_type,
   priceCents: r.price_cents,
   expiresAt: r.expires_at,
+  orderNo: r.order_no,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 })
@@ -192,6 +196,7 @@ export class Repository {
     this.addColumnIfMissing('accounts', 'plan_type', 'TEXT')
     this.addColumnIfMissing('accounts', 'price_cents', 'INTEGER')
     this.addColumnIfMissing('accounts', 'expires_at', 'TEXT')
+    this.addColumnIfMissing('accounts', 'order_no', 'TEXT')
   }
 
   /** 旧库升级：缺列时补列（SQLite 不支持 ADD COLUMN IF NOT EXISTS）。 */
@@ -216,11 +221,11 @@ export class Repository {
   // ---------- accounts ----------
 
   /** 批量新增；已存在的邮箱计入 duplicates。meta 写入本批每个新增账号。 */
-  addMany(items: ParsedAccount[], meta: PlanMeta = EMPTY_PLAN_META): { added: number; addedIds: number[]; duplicates: string[] } {
+  addMany(items: ParsedAccount[], meta: PlanMeta = EMPTY_PLAN_META, orderNo: string | null = null): { added: number; addedIds: number[]; duplicates: string[] } {
     const insert = this.db.prepare(
       `INSERT OR IGNORE INTO accounts
-         (email, password_enc, mfa_secret_enc, status, plan_type, price_cents, expires_at, created_at, updated_at)
-       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+         (email, password_enc, mfa_secret_enc, status, plan_type, price_cents, expires_at, order_no, created_at, updated_at)
+       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
     )
     const duplicates: string[] = []
     const addedIds: number[] = []
@@ -228,7 +233,7 @@ export class Repository {
     this.db.transaction(() => {
       for (const a of items) {
         const ts = now()
-        const res = insert.run(a.email, this.crypto.encrypt(a.password), this.crypto.encrypt(a.mfaSecret), meta.planType, meta.priceCents, meta.expiresAt, ts, ts)
+        const res = insert.run(a.email, this.crypto.encrypt(a.password), this.crypto.encrypt(a.mfaSecret), meta.planType, meta.priceCents, meta.expiresAt, orderNo, ts, ts)
         if (res.changes === 1) {
           added += 1
           addedIds.push(Number(res.lastInsertRowid))
@@ -236,6 +241,12 @@ export class Repository {
       }
     })()
     return { added, addedIds, duplicates }
+  }
+
+  /** 给还没有订单号的账号补订单号，用于关联旧订单。返回实际更新数。 */
+  backfillOrderNo(ids: number[], orderNo: string): number {
+    const stmt = this.db.prepare('UPDATE accounts SET order_no = ? WHERE id = ? AND order_no IS NULL')
+    return this.db.transaction(() => ids.reduce((n, id) => n + stmt.run(orderNo, id).changes, 0))()
   }
 
   /** 批量修改购买信息：patch 里存在的字段才更新。返回实际存在并被更新的账号数。 */
@@ -438,6 +449,16 @@ export class Repository {
     this.db
       .prepare('INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json')
       .run(key, JSON.stringify(value))
+  }
+
+  /** 店铺会话含 cookie 凭据，加密后存入 settings。 */
+  getShopSession<T>(): T | null {
+    const r = this.getSetting<{ enc: string }>('shopSession')
+    return r?.enc ? (JSON.parse(this.crypto.decrypt(Buffer.from(r.enc, 'base64'))) as T) : null
+  }
+
+  setShopSession(state: unknown): void {
+    this.setSetting('shopSession', { enc: this.crypto.encrypt(JSON.stringify(state)).toString('base64') })
   }
 
   purchases<T>(all = false): T[] {

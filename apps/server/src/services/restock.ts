@@ -40,6 +40,8 @@ export interface Settings {
   picks?: Chosen[]
 }
 const defaults: Settings = { enabled: false, dryRun: true, interval: 60, budget: 500, rules: [] }
+/** 自动核查适用的人工核对原因。店铺已关闭订单和金额不符不在其中。 */
+const RECHECKABLE = /人工验证|交付格式异常|付款后发货或导入等待超时|未确认支付或发货|同邮箱账号|本地账号重复/
 type State = 'creating' | 'waiting' | 'paid' | 'importing' | 'testing' | 'review' | 'done' | 'closed'
 interface Purchase {
   id: string
@@ -258,10 +260,12 @@ export class Restock {
       lastScan: this.lastScan,
       decisions: this.decisions,
       spent: orders.filter((o) => o.created >= dayStart() || active(o)).reduce((sum, o) => sum + o.amount, 0),
-      orders: orders.map(({ password, checks, local, plan, ...o }) => {
+      orders: orders.map((full) => {
+        const { password, checks, local, plan, ...o } = full
         const missingLink = o.state === 'review' && o.trade && !o.url && o.message === '订单金额与预期不符，暂停付款'
         return {
           ...o,
+          canRecheck: this.recheckable(full),
           message: missingLink ? '原付款链接未保存，请到店铺核对原单' : o.message,
           url: o.state === 'waiting' ? o.url : '',
         }
@@ -295,9 +299,13 @@ export class Restock {
   }
   /**
    * 恢复自动处理。适用两种人工核对订单：
-   * - 因店铺要求人工验证而中断取货：回到等待付款，重新计时 30 分钟，不重复发飞书通知。
+   * - 自动核查（见 RECHECKABLE）：回到等待付款，重新向店铺取货并计时 30 分钟，不重复发飞书通知。
    * - 账号已取回，但导入、分组核对或触发质量计划失败：回到导入核对，账号已在目标分组时继续质检。
    */
+  /** 可以自动核查的人工核对订单：已有店铺订单号，账号尚未导入，原因是可重试的取货或交付问题。 */
+  private recheckable(o: Purchase) {
+    return o.state === 'review' && !!o.trade && !o.local?.length && RECHECKABLE.test(o.message)
+  }
   resume(id: string) {
     if (this.running) throw Error('检查中，请稍后再试')
     const o = this.repo.purchases<Purchase>().find((x) => x.id === id)
@@ -308,7 +316,7 @@ export class Restock {
       this.next = 0
       return
     }
-    if (!o || o.state !== 'review' || !o.trade || o.local?.length || !o.message.includes('人工验证'))
+    if (!o || !this.recheckable(o))
       throw Error('订单状态不允许恢复')
     o.created = Date.now()
     this.change(o, 'waiting', '已恢复自动取货，等待店铺确认付款')
@@ -699,11 +707,11 @@ export class Restock {
         if ((await this.client.findAccountsByEmail(email)).length)
           return this.change(o, 'review', 'Sub2API 已有同邮箱账号，未覆盖')
       if (this.runner.currentJobId() !== null) return
-      const { addedIds } = this.repo.addMany(parsed.accounts, {
-        planType: /10[x倍]|x10/i.test(o.title) ? '10xteam' : '5xteam',
-        priceCents: o.price,
-        expiresAt: null,
-      })
+      const { addedIds } = this.repo.addMany(
+        parsed.accounts,
+        { planType: /10[x倍]|x10/i.test(o.title) ? '10xteam' : '5xteam', priceCents: o.price, expiresAt: null },
+        o.trade,
+      )
       if (addedIds.length !== o.quantity) return this.change(o, 'review', '本地账号重复')
       o.local = addedIds
       this.change(o, 'importing', '正在导入目标分组')

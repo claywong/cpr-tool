@@ -126,6 +126,10 @@ const columns = computed<DataTableColumns<Account>>(() => [
       ])
     },
   },
+  {
+    title: '订单号', key: 'orderNo', width: 190,
+    render: (a) => a.orderNo ?? '—',
+  },
   { title: '次数', key: 'attempts', width: 60 },
   {
     title: '最近错误', key: 'error', minWidth: 140,
@@ -171,7 +175,7 @@ onBeforeUnmount(() => { window.clearInterval(poll); window.clearTimeout(searchTi
     </n-space>
 
     <n-data-table
-      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Account) => a.id" :scroll-x="1030"
+      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Account) => a.id" :scroll-x="1220"
       v-model:checked-row-keys="checked as never" :bordered="false"
       :pagination="{ page: query.page, pageSize: PAGE_SIZE, itemCount: total, showQuickJumper: true, prefix: ({ itemCount }) => `共 ${itemCount} 条` }"
       @update:page="setQuery({ page: $event })"

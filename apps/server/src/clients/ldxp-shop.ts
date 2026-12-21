@@ -168,16 +168,29 @@ export const recognize: Solver = async (image) => {
 
 /** 店铺返回 403 后，暂停建立会话的时间。 */
 const sessionBlocked = 600000
-const sessionTtl = 900000 // PHPSESSID 约 24 分钟，提前续期
 const sessionCooldown = 300000 // 识别失败后冷却，避免触发店铺风控
 const orderPage = origin + '/order'
 
+/** 需要跨重启保留的会话状态。cookies 是店铺会话凭据，存储时必须加密。 */
+export interface SessionState {
+  visitorId: string
+  cookies: [string, string][]
+  verifiedAt: number
+  retryAt: number
+}
+export interface SessionStore {
+  load(): SessionState | null
+  save(state: SessionState): void
+}
+
 export class Shop {
-  private readonly visitorId = randomBytes(8).toString('hex')
+  private visitorId = randomBytes(8).toString('hex')
   private readonly cookies = new Map<string, string>()
   private next = 0
   private verifiedAt = 0
   private retryAt = 0
+  /** 最近 1 小时的请求记录，只用于 403 诊断。 */
+  private sent: { at: number; captcha: boolean }[] = []
   constructor(
     private readonly http: typeof fetch = fetch,
     private readonly pace = 1000,
@@ -186,7 +199,52 @@ export class Shop {
     private readonly solve: Solver = recognize,
     private readonly shops: ShopInfo[] = defaultShops,
     private readonly log: Log = noopLog,
-  ) {}
+    private readonly store?: SessionStore,
+  ) {
+    this.restore()
+  }
+
+  private restore() {
+    try {
+      const s = this.store?.load()
+      if (!s || !/^[0-9a-f]{16}$/.test(s.visitorId) || !Array.isArray(s.cookies)) return
+      this.visitorId = s.visitorId
+      for (const [k, v] of s.cookies) if (typeof k === 'string' && typeof v === 'string') this.cookies.set(k, v)
+      this.verifiedAt = Number(s.verifiedAt) || 0
+      this.retryAt = Number(s.retryAt) || 0
+      this.log.info({ verified: this.verifiedAt > 0, blockedSeconds: Math.max(0, Math.round((this.retryAt - Date.now()) / 1000)) }, '已恢复店铺会话')
+    } catch (e) {
+      this.log.warn({ error: errText(e) }, '读取店铺会话失败，已忽略')
+    }
+  }
+
+  private persist() {
+    try {
+      this.store?.save({ visitorId: this.visitorId, cookies: [...this.cookies], verifiedAt: this.verifiedAt, retryAt: this.retryAt })
+    } catch (e) {
+      this.log.warn({ error: errText(e) }, '保存店铺会话失败')
+    }
+  }
+
+  /** 403 时记录请求量、验证码次数和限流响应头，用于确认店铺的限流规则。不记录响应正文。 */
+  private traffic(path: string, r: Response) {
+    const now = Date.now()
+    const within = (ms: number) => this.sent.filter((x) => now - x.at < ms)
+    const headers: Record<string, string> = {}
+    r.headers?.forEach?.((v, k) => {
+      if (/^(retry-after|ratelimit|x-ratelimit|server|via|cf-ray|x-waf)/i.test(k)) headers[k] = v.slice(0, 100)
+    })
+    return {
+      path,
+      requests5m: within(300000).length,
+      requests10m: within(600000).length,
+      requests1h: this.sent.length,
+      captchaStarts10m: within(600000).filter((x) => x.captcha).length,
+      captchaStarts1h: this.sent.filter((x) => x.captcha).length,
+      sessionAgeSeconds: this.verifiedAt ? Math.round((now - this.verifiedAt) / 1000) : null,
+      headers,
+    }
+  }
 
   private async send(href: string, body: Row | undefined, ref: string) {
     const url = new URL(href, origin)
@@ -195,6 +253,9 @@ export class Shop {
     this.next = at + this.pace
     if (at > Date.now()) await delay(at - Date.now())
     const cookie = [...this.cookies].map(([k, v]) => k + '=' + v).join('; ')
+    const sentAt = Date.now()
+    this.sent = this.sent.filter((x) => sentAt - x.at < 3600000)
+    this.sent.push({ at: sentAt, captcha: url.pathname.endsWith('/captchaStart') })
     const r = await this.http(url.href, {
       method: body ? 'POST' : 'GET',
       redirect: 'error',
@@ -213,7 +274,10 @@ export class Shop {
       const i = pair.indexOf('=')
       if (i > 0) this.cookies.set(pair.slice(0, i).trim(), pair.slice(i + 1))
     }
-    if (r.status === 403) throw new CheckoutError('店铺要求人工验证（HTTP 403）')
+    if (r.status === 403) {
+      this.log.warn(this.traffic(url.pathname, r), '店铺返回 403，限流诊断')
+      throw new CheckoutError('店铺要求人工验证（HTTP 403）')
+    }
     if (!r.ok) throw new CheckoutError('店铺请求失败（HTTP ' + r.status + '）')
     return r
   }
@@ -227,9 +291,12 @@ export class Shop {
     return data.data
   }
 
-  /** 取卡密前必须先过验证码并按联系方式查询订单，店铺才在该会话内放行 Order/info。 */
+  /**
+   * 取卡密前必须先过验证码并按联系方式查询订单，店铺才在该会话内放行 Order/info。
+   * 不按时钟提前续期：会话建立后一直复用，店铺返回「需要会话验证」时才由 delivery 重建。
+   */
   private async session() {
-    if (!this.contact || Date.now() - this.verifiedAt < sessionTtl) return
+    if (!this.contact || this.verifiedAt) return
     if (Date.now() < this.retryAt) throw new CheckoutError('店铺会话验证冷却中，稍后重试')
     this.log.info({}, '开始建立店铺查询会话（验证码 + 联系方式查询）')
     try {
@@ -238,6 +305,7 @@ export class Shop {
       // 店铺返回 403 时暂停建立会话，避免继续请求验证码接口加重限流。
       if (String((e as Error)?.message).includes('人工验证')) {
         this.retryAt = Date.now() + sessionBlocked
+        this.persist()
         this.log.warn({ cooldownSeconds: sessionBlocked / 1000 }, '店铺拒绝验证码接口（HTTP 403），暂停建立会话')
       }
       throw e
@@ -267,11 +335,13 @@ export class Shop {
       const keywords = this.contact
       await this.request('/shopApi/Order/list', { status: 999, current: 1, pageSize: 1, keywords, ticket: checked.ticket }, orderPage)
       this.verifiedAt = Date.now()
+      this.persist()
       this.log.info({ attempt: i + 1 }, '店铺查询会话已建立')
       return
     }
     this.log.warn({ cooldownSeconds: sessionCooldown / 1000 }, '验证码连续识别失败，进入冷却')
     this.retryAt = Date.now() + sessionCooldown
+    this.persist()
     throw new CheckoutError('验证码识别失败，稍后重试')
   }
 
@@ -415,6 +485,7 @@ export class Shop {
       if (!this.contact || !String(e?.message).startsWith('需要会话验证')) throw e
       this.log.warn({ trade: o.trade }, '店铺提示会话失效，重新验证后重试')
       this.verifiedAt = 0
+      this.persist()
       await this.session()
       return info()
     })

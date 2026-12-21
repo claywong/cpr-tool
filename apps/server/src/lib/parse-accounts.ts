@@ -1,5 +1,6 @@
 /**
  * 解析 `邮箱----密码----MFA密钥` 文本。
+ * 只取前三段，第三段之后的内容（例如接码链接）一律丢弃，不保存。
  * @author wangzhong
  */
 export interface ParsedAccount {
@@ -31,8 +32,8 @@ export function parseAccountLines(text: string): ParseResult {
     if (!line) return
     const lineNo = index + 1
     const parts = line.split(SEPARATOR)
-    if (parts.length !== 3) {
-      skipped.push({ line: lineNo, reason: '格式必须是 邮箱----密码----MFA密钥' })
+    if (parts.length < 3) {
+      skipped.push({ line: lineNo, reason: '格式必须以 邮箱----密码----MFA密钥 开头' })
       return
     }
     const [email, password, mfaSecret] = parts.map((p) => p.trim())
