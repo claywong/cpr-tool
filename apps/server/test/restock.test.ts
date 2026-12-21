@@ -376,6 +376,32 @@ it('检测失败告警、锁住分组并隐藏密钥', async () => {
   expect(JSON.stringify([bot.send.mock.calls, service.view()])).not.toContain('UNIQUE_')
 })
 
+it('导入后质量计划尚未创建时留在导入核对，计划出现后继续质检', async () => {
+  shop.delivery.mockResolvedValueOnce(['bizonly@example.org----pw----MFA'])
+  const queue = vi
+    .spyOn(client, 'queueQuality')
+    .mockRejectedValueOnce(Error('没有可用质量计划'))
+    .mockResolvedValue({ plan: 10, baseline: 0 })
+  vi.spyOn(client, 'qualityResult').mockResolvedValue('pass')
+  for (let i = 0; i < 6 && queue.mock.calls.length < 1; i++) await service.tick()
+  expect(queue).toHaveBeenCalledTimes(1)
+  expect(service.view().orders[0].state).toBe('importing')
+  await service.tick()
+  expect(queue).toHaveBeenCalledTimes(2)
+  expect(service.view().orders[0].state).toBe('testing')
+})
+
+it('质量计划超过 3 分钟仍未创建时转人工核对', async () => {
+  shop.delivery.mockResolvedValueOnce(['bizonly@example.org----pw----MFA'])
+  vi.spyOn(client, 'queueQuality').mockRejectedValue(Error('没有可用质量计划'))
+  for (let i = 0; i < 3; i++) await service.tick()
+  const stored = repo.purchases<any>(true)[0]
+  expect(stored.state).toBe('importing')
+  repo.savePurchase({ ...stored, importingAt: Date.now() - 181000 }, true)
+  await service.tick()
+  expect(service.view().orders[0]).toMatchObject({ state: 'review', message: expect.stringContaining('质量计划失败') })
+})
+
 it('新账号质量计划列表不返回模板内容或账号机密', async () => {
   const sub = new Sub2apiClient('https://test.local', 'KEY', {
     fetchImpl: async () =>
