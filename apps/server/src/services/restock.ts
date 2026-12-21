@@ -406,7 +406,17 @@ export class Restock {
       })
     return this.running
   }
-  private async cycle(force: boolean) {
+  /** 手动强制补货：只处理指定分组，忽略开关、检查间隔和缺口判断；订单占用、预算、单价上限仍然生效。 */
+  async forceBuy(group: string) {
+    if (!this.settings().rules.some((r) => r.group === group)) throw Error('分组没有补货规则')
+    if (this.running) throw Error('检查中，请稍后再试')
+    this.running = this.cycle(true, group).finally(() => {
+      this.running = undefined
+    })
+    return this.running
+  }
+  private async cycle(force: boolean, only?: string) {
+    const forced = only !== undefined
     const s = this.settings(),
       revision = this.version
     const blocked = new Set<string>()
@@ -429,11 +439,13 @@ export class Restock {
       }
       await this.notify(o)
     }
-    if (!s.enabled || (!force && Date.now() < this.next)) return
-    this.next = Date.now() + s.interval * 1000
+    if (!forced) {
+      if (!s.enabled || (!force && Date.now() < this.next)) return
+      this.next = Date.now() + s.interval * 1000
+    }
     for (const r of s.rules) {
       if (this.stopping || revision !== this.version) return
-      if (!r.enabled) continue
+      if (forced ? r.group !== only : !r.enabled) continue
       const note = (message: string, available?: number) => {
         this.decisions[r.group] = { message, available, at: Date.now() }
         if (this.lastNote.get(r.group) !== message) {
@@ -454,9 +466,9 @@ export class Restock {
           product: p,
           quantity: planned,
           message,
-        } = await this.evaluate(r, s.budget)
+        } = await this.evaluate(r, s.budget, forced)
         if (!p) {
-          if (available >= target) this.split(r.group, 0)
+          if (available >= target && !forced) this.split(r.group, 0)
           note(message, available)
           continue
         }
@@ -473,13 +485,13 @@ export class Restock {
           continue
         }
         this.log.info(
-          { group: r.group, shop: p.shop, key: p.key, price: p.price, stock: p.stock, quantity: planned },
+          { group: r.group, shop: p.shop, key: p.key, price: p.price, stock: p.stock, quantity: planned, forced },
           '已选商品，准备下单',
         )
         const checkout = await this.shop.prepare(p, planned, this.contact)
         const fresh = await this.inventory(r)
-        const quantity = Math.min(planned, this.missing(r, fresh.available))
-        if (fresh.available >= threshold || quantity < p.min) {
+        const quantity = forced ? planned : Math.min(planned, this.missing(r, fresh.available))
+        if ((!forced && fresh.available >= threshold) || quantity < p.min) {
           note('缺口变化，本轮跳过' + fresh.qualityNote, fresh.available)
           continue
         }
@@ -493,7 +505,8 @@ export class Restock {
           key: p.key,
           title: p.title,
           quantity,
-          remaining: r.targetConcurrency != null ? 0 : Math.min(target - available, target - fresh.available) - quantity,
+          remaining:
+            forced || r.targetConcurrency != null ? 0 : Math.min(target - available, target - fresh.available) - quantity,
           price: p.price,
           amount: p.price * quantity,
           minutes: p.minutes,
@@ -571,7 +584,7 @@ export class Restock {
     return this.evaluate(rule, budget)
   }
 
-  private async evaluate(r: Rule, budget: number) {
+  private async evaluate(r: Rule, budget: number, forced = false) {
     const { available, name, qualityNote } = await this.inventory(r)
     const capacityMode = r.targetConcurrency != null
     const target = r.targetConcurrency ?? r.target
@@ -580,11 +593,12 @@ export class Restock {
     const base = { available, name, target, threshold, quantity: 0, product: null }
     if (this.repo.purchases<Purchase>().some((o) => o.group === r.group))
       return { ...base, message: '原订单占用，暂停新购' + qualityNote }
-    if (available >= threshold) return { ...base, message: '无需补货' + qualityNote }
+    if (!forced && available >= threshold) return { ...base, message: '无需补货' + qualityNote }
     const { products, picked, stale } = withPicks(await this.scan(), this.settings().picks!)
     this.noteStale(stale)
     const remaining = Math.round(budget * 100) - this.view().spent
-    const gap = Math.min(capacityMode ? Infinity : split || target, this.missing(r, available))
+    // 强制补货不看缺口，数量只受「单次最多」、库存和预算限制。
+    const gap = forced ? Infinity : Math.min(capacityMode ? Infinity : split || target, this.missing(r, available))
     for (const product of products) {
       const quantity = Math.min(gap, r.limit, product.stock, Math.floor(remaining / product.price))
       if (product.reason || product.minutes < 30 || product.price > Math.round(r.price * 100) || quantity < product.min)

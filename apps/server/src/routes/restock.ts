@@ -67,6 +67,14 @@ export function registerRestockApi(app: FastifyInstance, service: Restock, logs?
     await service.tick()
     return view()
   })
+  app.post<{ Body: { group: string } }>('/api/restock/force', async (req, reply) => {
+    try {
+      await service.forceBuy(String(req.body?.group ?? ''))
+      return view()
+    } catch (e) {
+      return reply.code(409).send({ code: 40903, message: e instanceof Error ? e.message : '强制补货失败', data: null })
+    }
+  })
   app.post<{ Params: { id: string } }>('/api/restock/orders/:id/close', async (req, reply) => {
     try {
       service.close(req.params.id)

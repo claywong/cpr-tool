@@ -304,6 +304,30 @@ async function act(path: string, save = false) {
     busy.value = false
   }
 }
+async function force(rule: Rule) {
+  if (busy.value || dirty.value) return
+  const real = !info.value?.settings.dryRun
+  if (
+    !(await confirmDialog({
+      title: '强制补货',
+      content:
+        '将忽略「启用补货」开关、检查间隔和缺口判断，立即为该分组选品' +
+        (real ? '并创建真实订单。订单占用、预算和最高单价限制仍然生效。' : '。当前为仅模拟，不会真实下单。'),
+      positiveText: '强制补货',
+      danger: real,
+    }))
+  )
+    return
+  busy.value = true
+  try {
+    info.value = await request<Status>('/api/restock/force', { method: 'POST', body: JSON.stringify({ group: rule.group }) })
+    notify.success('强制补货已执行，结果见分组决策和运行日志')
+  } catch (e) {
+    notify.error((e as Error).message)
+  } finally {
+    busy.value = false
+  }
+}
 function add() {
   const g = groups.value.find((g) => g.enabled && !draft.value?.rules.some((r) => r.group === g.id))
   if (!g) return notify.warning('没有更多可选分组')
@@ -423,6 +447,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
                     />排除降智</label
                   >
                   <n-button :loading="busy" @click="calculate(r)">试算选品</n-button>
+                  <n-button type="warning" :disabled="dirty || busy || info.busy" @click="force(r)">强制补货</n-button>
                   <span v-if="!dirty && info.decisions[r.group]"
                     >{{ r.targetConcurrency != null ? '可用并发' : '可用账号' }}
                     {{ info.decisions[r.group].available ?? '—' }} · {{ info.decisions[r.group].message }}

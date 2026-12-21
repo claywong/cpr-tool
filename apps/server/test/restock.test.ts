@@ -793,6 +793,17 @@ function capacityRule(targetConcurrency: number, excludeDegraded: boolean) {
   fake.performance[4] = { quality_samples: 3, degradation_percent: 0, paused: true }
   return capacity
 }
+it('强制补货：补货关闭时也下单，只处理指定分组，订单占用时不重复下单', async () => {
+  service.save({ ...cfg, enabled: false })
+  await service.tick()
+  expect(shop.buy).not.toHaveBeenCalled()
+  await expect(service.forceBuy('99')).rejects.toThrow('分组没有补货规则')
+  await service.forceBuy('2')
+  expect(shop.buy).toHaveBeenCalledTimes(1)
+  expect(service.view().orders[0].state).toBe('waiting')
+  await service.forceBuy('2')
+  expect(shop.buy).toHaveBeenCalledTimes(1)
+})
 it('目标并发按可用账号上限求和，缺口向上取整，同价优先质保长', async () => {
   capacityRule(171, true)
   shop.catalog.mockResolvedValueOnce([
