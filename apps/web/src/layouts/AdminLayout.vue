@@ -8,7 +8,7 @@ import {
 import { MenuOutline, MoonOutline, SunnyOutline } from '@vicons/ionicons5'
 import { routes } from '../router'
 import { useThemeMode } from '../lib/theme'
-import { appState, locked, startHealthPolling, stopHealthPolling, submitToken } from '../stores/appState'
+import { appState, authed, locked, startHealthPolling, stopHealthPolling, submitToken } from '../stores/appState'
 import { autoFollowRunningJob } from '../stores/jobFollower'
 
 const route = useRoute()
@@ -51,14 +51,14 @@ autoFollowRunningJob()
 </script>
 
 <template>
-  <n-layout :has-sider="!narrow" class="shell">
-    <n-drawer v-if="narrow" v-model:show="drawer" placement="left" :width="240">
+  <n-layout :has-sider="!narrow && authed" class="shell">
+    <n-drawer v-if="narrow && authed" v-model:show="drawer" placement="left" :width="240">
       <n-drawer-content title="cpr-tool" body-content-style="padding: 0" :native-scrollbar="false">
         <n-menu :value="(route.name as string)" :options="menuOptions" />
       </n-drawer-content>
     </n-drawer>
     <n-layout-sider
-      v-else
+      v-else-if="!narrow && authed"
       bordered collapse-mode="width" :collapsed-width="64" :width="208" show-trigger="bar"
       :collapsed="collapsed" :native-scrollbar="false" @update:collapsed="collapsed = $event"
     >
@@ -68,16 +68,16 @@ autoFollowRunningJob()
 
     <n-layout>
       <n-layout-header bordered class="header">
-        <n-button v-if="narrow" quaternary circle size="small" title="菜单" style="margin-right: 8px" @click="drawer = true">
+        <n-button v-if="narrow && authed" quaternary circle size="small" title="菜单" style="margin-right: 8px" @click="drawer = true">
           <template #icon><n-icon><menu-outline /></n-icon></template>
         </n-button>
-        <n-text strong style="font-size: 16px; white-space: nowrap">{{ route.meta.title }}</n-text>
+        <n-text v-if="authed" strong style="font-size: 16px; white-space: nowrap">{{ route.meta.title }}</n-text>
         <span style="flex: 1" />
         <n-space align="center" :size="narrow ? 6 : 12" :wrap="false">
-          <router-link v-if="locked" :to="{ name: 'jobs' }" style="text-decoration: none">
+          <router-link v-if="authed && locked" :to="{ name: 'jobs' }" style="text-decoration: none">
             <n-tag type="info" round size="small">任务 #{{ appState.health?.runningJobId }} 运行中</n-tag>
           </router-link>
-          <n-tag v-if="sub2api" :type="sub2api.ok ? 'success' : 'error'" round size="small" :bordered="false">
+          <n-tag v-if="authed && sub2api" :type="sub2api.ok ? 'success' : 'error'" round size="small" :bordered="false">
             {{ narrow ? 'sub2api' : 'sub2api：' }}{{ narrow ? '' : sub2api.ok ? '已连接' : sub2api.message }}
           </n-tag>
           <n-button quaternary circle size="small" :title="isDark ? '切换为浅色' : '切换为深色'" @click="toggle">
@@ -92,7 +92,7 @@ autoFollowRunningJob()
           <n-input v-model:value="tokenInput" type="password" show-password-on="click" placeholder="TOOL_TOKEN" @keyup.enter="submitToken(tokenInput)" />
           <n-button type="primary" @click="submitToken(tokenInput)">确定</n-button>
         </div>
-        <router-view v-else v-slot="{ Component }">
+        <router-view v-else-if="authed" v-slot="{ Component }">
           <div class="page"><component :is="Component" /></div>
         </router-view>
       </n-layout-content>

@@ -10,8 +10,13 @@ import { ApiError, api, setToken, type Health } from '../api/client'
 export const appState = reactive({
   health: null as Health | null,
   needToken: false,
+  /** 首次健康检查是否已返回。返回前不显示菜单，避免未授权时菜单闪现。 */
+  checked: false,
   version: 0,
 })
+
+/** 令牌校验通过后才显示菜单、标题和连接状态。 */
+export const authed = computed(() => appState.checked && !appState.needToken)
 
 /** 有任务运行时，所有会改动账号的操作都禁用。 */
 export const locked = computed(() => appState.health?.runningJobId != null)
@@ -26,6 +31,8 @@ export async function refreshHealth(): Promise<void> {
     appState.needToken = false
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) appState.needToken = true
+  } finally {
+    appState.checked = true
   }
 }
 
