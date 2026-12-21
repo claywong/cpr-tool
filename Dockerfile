@@ -1,6 +1,6 @@
 # 多阶段：构建前端 → 运行时（Playwright 官方镜像自带 Chromium 依赖）
 FROM node:24-slim AS build
-RUN corepack enable && npm i -g pnpm@12.11.2
+RUN npm i -g pnpm@12.11.2
 WORKDIR /app
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY apps/server/package.json apps/server/
