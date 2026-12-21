@@ -233,6 +233,29 @@ it('管理 API 默认禁用，验证参数并保存模拟策略', async () => {
   }
 })
 
+it('反向代理占用 Authorization 做 Basic Auth 时，X-Tool-Token 头仍可通过令牌校验', async () => {
+  const { buildApp } = await import('../src/app')
+  const { app } = await buildApp({
+    config: {
+      sub2apiUrl: fake.url, sub2apiAdminKey: 'KEY', toolSecret: Buffer.alloc(32, 1), toolToken: 'access',
+      host: '127.0.0.1', port: 0, authSiteUrl: '', sessionSiteUrl: '', batchSize: 2, batchTimeoutMs: 2000,
+      headless: true, dbPath: ':memory:', publicDir: '/missing',
+    },
+    authSite: stubAuthSite(),
+  })
+  try {
+    const url = '/api/restock'
+    const basic = 'Basic ' + Buffer.from('user:pass').toString('base64')
+    expect((await app.inject({ url, headers: { authorization: basic } })).statusCode).toBe(401)
+    expect((await app.inject({ url, headers: { authorization: basic, 'x-tool-token': 'wrong' } })).statusCode).toBe(401)
+    expect((await app.inject({ url, headers: { authorization: basic, 'x-tool-token': 'access' } })).statusCode).toBe(200)
+    expect((await app.inject({ url, headers: { 'x-tool-token': 'access' } })).statusCode).toBe(200)
+    expect((await app.inject({ url: url + '?token=access', headers: { authorization: basic } })).statusCode).toBe(200)
+  } finally {
+    await app.close()
+  }
+})
+
 it('真实协议桩：重查库存，按渠道名回退微信，匹配发货并拒绝异常金额', async () => {
   let stock = 4
   let requiresPassword = 1

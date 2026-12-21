@@ -77,14 +77,16 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
   const feishu = new Feishu(config.restock ?? {})
   const guard = new GuardService(repo, client, runner, now, feishu.ready ? (text, id) => feishu.send(text, id) : undefined)
 
-  // D10：设置 TOOL_TOKEN 后，所有 /api/* 要求 Bearer 令牌（SSE 可用 ?token=）。
+  // D10：设置 TOOL_TOKEN 后，所有 /api/* 要求令牌。读取顺序：X-Tool-Token 头、Bearer 头、?token=（SSE 用）。
+  // 前置反向代理可能占用 Authorization 头做 Basic Auth，所以只接受 Bearer 形式，Basic 等其他方案忽略。
   if (config.toolToken) {
     const expected = config.toolToken
     app.addHook('onRequest', async (req, reply) => {
       if (!req.url.startsWith('/api/')) return
-      const header = req.headers.authorization?.replace(/^Bearer\s+/i, '')
+      const custom = req.headers['x-tool-token']
+      const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1]
       const query = new URL(req.url, 'http://x').searchParams.get('token')
-      const given = header ?? query ?? ''
+      const given = (Array.isArray(custom) ? custom[0] : custom) ?? bearer ?? query ?? ''
       if (!safeEqual(given, expected)) {
         return reply.code(401).send({ code: 40101, message: '未授权', data: null })
       }

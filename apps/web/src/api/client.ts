@@ -235,7 +235,8 @@ export class ApiError extends Error {
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   // 没有请求体时不能声明 JSON，否则部分服务端会拒绝空 body
   const headers: Record<string, string> = init.body !== undefined ? { 'content-type': 'application/json' } : {}
-  if (getToken()) headers.authorization = `Bearer ${getToken()}`
+  // 不用 Authorization 头：反向代理可能用它做 Basic Auth，覆盖后会被代理拦截。
+  if (getToken()) headers['x-tool-token'] = getToken()
   const res = await fetch(path, { ...init, headers })
   const body = (await res.json().catch(() => null)) as { message?: string; data?: T } | null
   if (!res.ok) throw new ApiError(body?.message ?? `请求失败 ${res.status}`, res.status)
