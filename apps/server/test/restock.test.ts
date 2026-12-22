@@ -127,6 +127,9 @@ it('同组不重复下单，逐单重新选品，付款后只导入 Team，检�
   await service.tick()
   await service.tick()
   expect(service.view().orders.some((o) => o.state === 'done')).toBe(true)
+  const titles = bot.send.mock.calls.map((c) => c[3])
+  expect(titles).toContain('Sub2API 自动补货')
+  expect(titles).toContain('Sub2API 自动补货结果')
   expect(shop.buy).toHaveBeenCalledTimes(2)
   expect(shop.catalog).toHaveBeenCalledTimes(2)
   expect(service.view().orders[0].key).toBe('new')
@@ -844,7 +847,7 @@ function capacityRule(targetConcurrency: number, excludeDegraded: boolean) {
   fake.performance[4] = { quality_samples: 3, degradation_percent: 0, paused: true }
   return capacity
 }
-it('强制补货：补货关闭时也下单，只处理指定分组，订单占用时不重复下单', async () => {
+it('强制补货：补货关闭时也下单，只处理指定分组，订单未结时仍可再次下单', async () => {
   service.save({ ...cfg, enabled: false })
   await service.tick()
   expect(shop.buy).not.toHaveBeenCalled()
@@ -852,8 +855,13 @@ it('强制补货：补货关闭时也下单，只处理指定分组，订单占�
   await service.forceBuy('2')
   expect(shop.buy).toHaveBeenCalledTimes(1)
   expect(service.view().orders[0].state).toBe('waiting')
-  await service.forceBuy('2')
+  // 原订单未结：自动检查仍暂停新购，强制补货照常下单。
+  service.save(cfg)
+  await service.tick()
   expect(shop.buy).toHaveBeenCalledTimes(1)
+  await service.forceBuy('2')
+  expect(shop.buy).toHaveBeenCalledTimes(2)
+  expect(service.view().orders).toHaveLength(2)
 })
 it('目标并发按可用账号上限求和，缺口向上取整，同价优先质保长', async () => {
   capacityRule(171, true)

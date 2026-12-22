@@ -422,7 +422,8 @@ export class Restock {
       o.trade ? '店铺订单号 ' + o.trade : '未取得店铺订单号 · 本地记录 ' + o.id,
     ].join('\n')
     try {
-      await this.bot.send(text, o.id + '-' + o.state, o.state === 'waiting' ? o.url : undefined)
+      const title = o.state === 'waiting' ? 'Sub2API 自动补货' : 'Sub2API 自动补货结果'
+      await this.bot.send(text, o.id + '-' + o.state, o.state === 'waiting' ? o.url : undefined, title)
       o.notified = true
       this.repo.savePurchase(o, active(o))
       this.log.info({ order: o.id, trade: o.trade, state: o.state }, '飞书通知已发送')
@@ -456,7 +457,7 @@ export class Restock {
       })
     return this.running
   }
-  /** 手动强制补货：只处理指定分组，忽略开关、检查间隔和缺口判断；订单占用、预算、单价上限仍然生效。 */
+  /** 手动强制补货：只处理指定分组，忽略开关、检查间隔、缺口判断和订单占用；预算、单价上限仍然生效。 */
   async forceBuy(group: string) {
     if (!this.settings().rules.some((r) => r.group === group)) throw Error('分组没有补货规则')
     if (this.running) throw Error('检查中，请稍后再试')
@@ -503,7 +504,7 @@ export class Restock {
           this.log.info({ group: r.group, available }, '补货决策：' + message)
         }
       }
-      if (blocked.has(r.group)) {
+      if (!forced && blocked.has(r.group)) {
         note('订单占用，暂停新购')
         continue
       }
@@ -641,7 +642,7 @@ export class Restock {
     const split = this.repo.getSetting<Record<string, number>>('restock-splits')?.[r.group] ?? 0
     const threshold = capacityMode || split > 0 ? target : r.min
     const base = { available, name, target, threshold, quantity: 0, product: null }
-    if (this.repo.purchases<Purchase>().some((o) => o.group === r.group))
+    if (!forced && this.repo.purchases<Purchase>().some((o) => o.group === r.group))
       return { ...base, message: '原订单占用，暂停新购' + qualityNote }
     if (!forced && available >= threshold) return { ...base, message: '无需补货' + qualityNote }
     const { products, picked, stale } = withPicks(await this.scan(), this.settings().picks!)

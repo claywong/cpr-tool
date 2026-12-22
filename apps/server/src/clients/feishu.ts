@@ -37,7 +37,7 @@ export class Feishu {
     return result
   }
 
-  async send(text: string, id: string, url?: string) {
+  async send(text: string, id: string, url?: string, title = 'Sub2API 自动补货') {
     if (!this.ready) throw Error('飞书未配置')
     const { appId, secret, openId, email } = this.config
     const auth = await this.post('auth/v3/tenant_access_token/internal', { app_id: appId, app_secret: secret })
@@ -60,7 +60,7 @@ export class Feishu {
         receive_id: openId || email,
         msg_type: 'post',
         uuid: createHash('sha256').update(id).digest('hex').slice(0, 36),
-        content: JSON.stringify({ zh_cn: { title: 'Sub2API 自动补货', content: rows } }),
+        content: JSON.stringify({ zh_cn: { title, content: rows } }),
       },
       token,
     )

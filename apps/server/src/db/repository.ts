@@ -143,7 +143,7 @@ export class Repository {
         id TEXT PRIMARY KEY, group_id TEXT NOT NULL, active INTEGER NOT NULL,
         created INTEGER NOT NULL, amount INTEGER NOT NULL, payload BLOB NOT NULL
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS purchase_active_group ON purchases(group_id) WHERE active=1;
+      DROP INDEX IF EXISTS purchase_active_group;
       CREATE TABLE IF NOT EXISTS accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         email TEXT NOT NULL UNIQUE,
