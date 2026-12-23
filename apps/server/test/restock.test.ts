@@ -131,6 +131,9 @@ it('同组不重复下单，逐单重新选品，付款后只导入 Team，检�
   const titles = bot.send.mock.calls.map((c) => c[3])
   expect(titles).toContain('Sub2API 自动补货')
   expect(titles).toContain('Sub2API 自动补货结果')
+  // 订单号 001、标价 ¥72.00
+  expect(bot.send.mock.calls[0][0]).toContain('编号 0172')
+  expect(bot.send.mock.calls[0][0]).not.toContain('店铺订单号')
   expect(shop.buy).toHaveBeenCalledTimes(2)
   expect(shop.catalog).toHaveBeenCalledTimes(2)
   expect(service.view().orders[0].key).toBe('new')
@@ -1024,7 +1027,7 @@ it('付款链接无效仍保存店铺订单号，不发送异常网址', async (
   )
   await service.tick()
   expect(service.view().orders[0]).toMatchObject({ state: 'review', trade: 'T123', url: '' })
-  expect(bot.send.mock.calls[0][0]).toContain('店铺订单号 T123')
+  expect(bot.send.mock.calls[0][0]).toContain('编号 2372')
   expect(bot.send.mock.calls[0][2]).toBeUndefined()
 })
 
@@ -1049,8 +1052,7 @@ it.each([
   if (amount > 0) {
     expect(record.amount).toBe(amount)
     expect(service.view().spent).toBe(amount)
-    expect(bot.send.mock.calls[0][0]).toContain('¥' + (amount / 100).toFixed(2))
-    expect(bot.send.mock.calls[0][0]).toContain('¥' + (price / 100).toFixed(2))
+    expect(bot.send.mock.calls[0][0]).not.toContain('¥')
   }
 })
 it('总价误差按整单计算，取货核对店铺返回的应付金额', async () => {

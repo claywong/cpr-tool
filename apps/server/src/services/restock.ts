@@ -417,22 +417,13 @@ export class Restock {
   private async notify(o: Purchase) {
     if (o.notified || !['waiting', 'review', 'done'].includes(o.state)) return
     const quote = o.price * o.quantity
-    const pricing =
-      quote === o.amount
-        ? '¥' + (o.amount / 100).toFixed(2)
-        : '标价 ¥' +
-          (quote / 100).toFixed(2) +
-          ' · 应付 ¥' +
-          (o.amount / 100).toFixed(2) +
-          '（偏差 ' +
-          (((o.amount - quote) * 100) / quote).toFixed(2) +
-          '%）'
     const text = [
       o.name + ' · ' + o.message,
       o.title,
-      '数量 ' + o.quantity + ' · ' + pricing + ' · ' + o.channel,
+      '数量 ' + o.quantity + ' · ' + o.channel,
       '标题承诺降智质保 ' + o.minutes + ' 分钟，请核对实际售后条款',
-      o.trade ? '店铺订单号 ' + o.trade : '未取得店铺订单号 · 本地记录 ' + o.id,
+      // 编号 = 店铺订单号后 2 位 + 标价的整数元，便于付款时核对。
+      o.trade ? '编号 ' + o.trade.slice(-2) + Math.floor(quote / 100) : '未取得店铺订单号 · 本地记录 ' + o.id,
     ].join('\n')
     try {
       const title = o.state === 'waiting' ? 'Sub2API 自动补货' : 'Sub2API 自动补货结果'
