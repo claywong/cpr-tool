@@ -591,6 +591,11 @@ export class Sub2apiClient {
     return body.data ?? null
   }
 
+  /** 只修改账号的并发上限。 */
+  async setConcurrency(accountId: string, concurrency: number): Promise<void> {
+    await this.mustCall(`/accounts/${accountId}`, '修改 sub2api 账号并发', { method: 'PUT', body: JSON.stringify({ concurrency }) })
+  }
+
   /** 用新凭据更新已有账号，并恢复为 active、清除错误状态。失败时抛出异常。 */
   async refreshCredentials(accountId: string, credentials: Record<string, unknown>): Promise<void> {
     await this.mustCall(`/accounts/${accountId}`, '更新 sub2api 账号凭据', {

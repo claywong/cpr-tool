@@ -1223,3 +1223,32 @@ it('时间段目标为 0 时不下单，强制补货忽略时间段', async () =
   expect(service.view().decisions['2'].message).toContain('时间段 全部 00:00–24:00 目标 0')
   expect(() => service.save({ ...cfg, rules: [{ ...cfg.rules[0], windows }] })).toThrow('时间段无效')
 })
+
+it('并发不够先提高账号并发，目标归零或关闭开关后降回导入并发', async () => {
+  const setup = () => {
+    repo.setSetting('import', { concurrencyLimit: 25 })
+    const rows = [{ account_id: 1, is_available: true }]
+    vi.mocked(client.getOps).mockImplementation(async (path) => ({
+      enabled: true,
+      account: path.startsWith('concurrency?') ? [{ account_id: 1, group_id: 2, max_capacity: 25 }] : rows,
+      group: { 2: { group_id: 2, total_accounts: 1 } },
+    }))
+    fake.performance[1] = { quality_samples: 3, degradation_percent: 0 }
+  }
+  setup()
+  let concurrency = 25
+  vi.spyOn(client, 'listAllAccounts').mockImplementation(async () => [{ id: '1', concurrency }] as never)
+  vi.spyOn(client, 'listAccountGroups').mockResolvedValue(new Map([['1', [{ id: '2' }]]]) as never)
+  const set = vi.spyOn(client, 'setConcurrency').mockImplementation(async (_, n) => {
+    concurrency = n
+  })
+  const rule = { ...cfg.rules[0], targetConcurrency: 30, boost: true, maxConcurrency: 30 }
+  service.save({ ...cfg, rules: [rule] })
+  await service.tick()
+  expect(set).toHaveBeenLastCalledWith('1', 30)
+  expect(shop.buy).not.toHaveBeenCalled()
+  service.save({ ...cfg, rules: [{ ...rule, boost: false, targetConcurrency: 1 }] })
+  await service.tick()
+  expect(set).toHaveBeenLastCalledWith('1', 25)
+  expect(set).toHaveBeenCalledTimes(2)
+})

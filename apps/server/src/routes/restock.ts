@@ -50,6 +50,7 @@ export function registerRestockApi(app: FastifyInstance, service: Restock, logs?
           '分组不可用',
           '分组、数量、计划或单价无效',
           '时间段无效',
+          '单账号最大并发无效',
         ].includes(e.message)
           ? e.message
           : '请检查分组配置、监控数据和店铺连接'

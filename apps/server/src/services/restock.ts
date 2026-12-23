@@ -9,6 +9,7 @@ import { errText, noopLog, type Log } from '../lib/log'
 import { list, obj } from '../lib/raw'
 import type { GuardService } from './guard'
 import type { JobRunner } from './job-runner'
+import { planConcurrency, resetChanges, type Change, type Member } from './restock-boost'
 import { effectiveRule, validWindows, type TimeWindow } from './restock-schedule'
 
 export interface Rule {
@@ -23,6 +24,9 @@ export interface Rule {
   plan: number
   /** 仅按并发的规则可用。重叠时取最小目标并发。 */
   windows?: TimeWindow[]
+  /** 目标并发不够时，先提高现有账号并发（仅按并发的规则）。 */
+  boost?: boolean
+  maxConcurrency?: number
 }
 /** 下单店铺。列表顺序即优先级，第一项最优先。 */
 export interface ShopConfig extends ShopInfo {
@@ -154,6 +158,11 @@ function validate(s: Settings) {
       throw Error('分组、数量、计划或单价无效')
     if (r.windows !== undefined && (!validWindows(r.windows) || (r.windows.length && r.targetConcurrency == null)))
       throw Error('时间段无效')
+    if (
+      (r.boost !== undefined && typeof r.boost !== 'boolean') ||
+      (r.boost && (r.targetConcurrency == null || !numberIn(r.maxConcurrency as number, 1, 1000)))
+    )
+      throw Error('单账号最大并发无效')
   }
 }
 
@@ -264,6 +273,7 @@ export class Restock {
   ) {}
   private lastNote = new Map<string, string>()
   private lastDelivery = new Map<string, string>()
+  private lastTune = new Map<string, string>()
 
   private perAccount() {
     return this.repo.getSetting<{ concurrencyLimit?: number }>('import')?.concurrencyLimit ?? null
@@ -493,6 +503,8 @@ export class Restock {
       }
       await this.notify(o)
     }
+    if (!forced)
+      await this.restoreConcurrency(s).catch((e) => this.log.warn({ error: errText(e) }, '恢复账号并发失败，下次重试'))
     if (!forced) {
       if (!s.enabled || (!force && Date.now() < this.next)) return
       this.next = Date.now() + s.interval * 1000
@@ -510,11 +522,13 @@ export class Restock {
           this.log.info({ group: r.group, available }, '补货决策：' + message)
         }
       }
-      if (!forced && blocked.has(r.group)) {
-        note('订单占用，暂停新购')
-        continue
-      }
       try {
+        // 等待付款期间也要调整并发，所以放在订单占用判断之前。
+        if (!forced && rule.boost) await this.tune(rule, s.dryRun)
+        if (!forced && blocked.has(r.group)) {
+          note('订单占用，暂停新购')
+          continue
+        }
         const {
           available,
           name,
@@ -627,6 +641,48 @@ export class Restock {
             : '监控或店铺查询失败，本轮暂停',
         )
       }
+    }
+  }
+
+  private async tune(rule: Rule, dryRun: boolean) {
+    const { changes } = await this.inventory(rule)
+    if (!changes.length) return
+    // 先记录再写入，中途失败时关闭开关仍能恢复。
+    if (!dryRun && changes.some((c) => c.to > c.from))
+      this.repo.setSetting('restock-boost', { ...this.boosted(), [rule.group]: rule.maxConcurrency! })
+    await this.applyConcurrency(rule.group, changes, dryRun)
+  }
+
+  private boosted() {
+    return this.repo.getSetting<Record<string, number>>('restock-boost') ?? {}
+  }
+
+  private async applyConcurrency(group: string, changes: Change[], dryRun: boolean) {
+    const text = changes.map((c) => '#' + c.id + ' ' + c.from + '→' + c.to).join('，')
+    if (dryRun) {
+      if (this.lastTune.get(group) !== text) this.log.info({ group }, '模拟 · 调整账号并发：' + text)
+      this.lastTune.set(group, text)
+      return
+    }
+    for (const c of changes) await this.client.setConcurrency(c.id, c.to)
+    this.log.info({ group }, '已调整账号并发：' + text)
+  }
+
+  /** 开关、规则或自动补货关闭后，把提高过的账号降回导入配置的并发。 */
+  private async restoreConcurrency(s: Settings) {
+    const flags = this.boosted()
+    const base = this.perAccount()
+    const off = Object.keys(flags).filter((g) => !s.enabled || !s.rules.some((r) => r.group === g && r.enabled && r.boost))
+    if (!off.length || !base || s.dryRun) return
+    const [all, groups] = [await this.client.listAllAccounts(), await this.client.listAccountGroups()]
+    for (const group of off) {
+      const members = all
+        .filter((a) => groups.get(a.id)?.some((g) => g.id === group))
+        .map((a) => ({ id: a.id, concurrency: a.concurrency ?? 0 }))
+      const changes = resetChanges(members, base, flags[group])
+      if (changes.length) await this.applyConcurrency(group, changes, false)
+      delete flags[group]
+      this.repo.setSetting('restock-boost', flags)
     }
   }
 
@@ -747,7 +803,7 @@ export class Restock {
     const sampleNote = unsampled.length ? ' · ' + unsampled.length + ' 个账号无质检样本' : ''
     const withNotes = (note: string) => note + exhaustedNote
     if (rule.targetConcurrency == null)
-      return { name: found.name, available: usable.length, qualityNote: withNotes(sampleNote ? sampleNote + '，已计入' : '') }
+      return { name: found.name, available: usable.length, changes: [], qualityNote: withNotes(sampleNote ? sampleNote + '，已计入' : '') }
     const load = obj(await this.client.getOps('concurrency?platform=openai&group_id=' + group))
     const accounts = list(load.account)
     const byId = new Map(accounts.map((a) => [String(a.account_id), a]))
@@ -771,7 +827,21 @@ export class Restock {
       throw Error('并发数据不完整')
     const capacity = (members: string[]) => members.reduce((sum, id) => sum + Number(byId.get(id)?.max_capacity), 0)
     const qualityNote = withNotes(sampleNote ? sampleNote + '，计入 ' + capacity(unsampled) + ' 并发' : '')
-    return { name: found.name, available: capacity(usable), qualityNote }
+    const base = this.perAccount()
+    if (!rule.boost) return { name: found.name, available: capacity(usable), changes: [], qualityNote }
+    if (!base) return { name: found.name, available: capacity(usable), changes: [], qualityNote: qualityNote + ' · 未设置导入并发，不调整账号并发' }
+    // 用账号的实时并发计算，监控快照可能还没反映刚做的修改。
+    const live = new Map(all.map((a) => [a.id, a.concurrency]))
+    const member = (id: string): Member => ({ id, concurrency: live.get(id) ?? Number(byId.get(id)?.max_capacity) })
+    const raisable = new Set(rows.filter((a) => a.is_available === true).map((a) => String(a.account_id)))
+    const others = rows.map((a) => String(a.account_id)).filter((id) => !usable.includes(id))
+    const plan = planConcurrency(usable.map(member), raisable, others.map(member), rule.targetConcurrency, base, rule.maxConcurrency!)
+    const up = plan.changes.filter((c) => c.to > c.from).length
+    return {
+      name: found.name,
+      ...plan,
+      qualityNote: qualityNote + (up ? ' · 提高 ' + up + ' 个账号并发' : ''),
+    }
   }
 
   private async advance(o: Purchase) {

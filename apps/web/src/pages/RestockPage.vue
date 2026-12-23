@@ -32,6 +32,8 @@ interface Rule {
   price: number
   plan: number
   windows?: TimeWindow[]
+  boost?: boolean
+  maxConcurrency?: number
 }
 interface ShopConfig {
   token: string
@@ -333,7 +335,14 @@ async function force(rule: Rule) {
 }
 function setTrigger(rule: Rule, mode: string) {
   rule.targetConcurrency = mode === 'capacity' ? 100 : null
-  if (mode !== 'capacity') delete rule.windows
+  if (mode !== 'capacity') {
+    delete rule.windows
+    delete rule.boost
+  }
+}
+function setBoost(rule: Rule, on: boolean) {
+  rule.boost = on
+  rule.maxConcurrency ??= 30
 }
 function add() {
   const g = groups.value.find((g) => g.enabled && !draft.value?.rules.some((r) => r.group === g.id))
@@ -491,6 +500,25 @@ onBeforeUnmount(() => window.clearInterval(timer))
                   <div>最高单价（元）<n-input-number v-model:value="r.price" :min="0.01" :precision="2" /></div>
                   <div>新账号质量计划<n-select v-model:value="r.plan" filterable :options="sources" /></div>
                 </div>
+                <n-space v-if="r.targetConcurrency != null" align="center">
+                  <label><n-switch :value="!!r.boost" @update:value="setBoost(r, $event)" /> 提高现有账号并发</label>
+                  <template v-if="r.boost">
+                    <span>单账号最大并发</span>
+                    <n-input-number
+                      :value="r.maxConcurrency"
+                      :min="1"
+                      :max="1000"
+                      :precision="0"
+                      style="width: 110px"
+                      @update:value="r.maxConcurrency = $event ?? 0"
+                    />
+                    <span class="muted">{{
+                      info.perAccount
+                        ? '并发不够时先提高，仍不够才买号；富余或关闭后降回导入并发 ' + info.perAccount + '。'
+                        : '导入配置未设置并发，开关不生效。'
+                    }}</span>
+                  </template>
+                </n-space>
                 <RestockWindows
                   v-if="r.targetConcurrency != null"
                   v-model="r.windows"

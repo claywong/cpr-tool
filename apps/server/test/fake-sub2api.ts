@@ -335,6 +335,7 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
         state.updates.push({ id: acc.id, body })
         if (body.credentials) acc.credentials = body.credentials as Record<string, unknown>
         if (typeof body.status === 'string') acc.status = body.status
+        if (typeof body.concurrency === 'number') acc.concurrency = body.concurrency
         ok(toDto(acc))
       })
       return
