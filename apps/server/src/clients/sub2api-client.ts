@@ -1,3 +1,4 @@
+import { CANDY_MODEL, CANDY_PROMPT, judgeCandy, type QualityVerdict } from './quality-check'
 import { scrub } from '../lib/mask'
 
 /**
@@ -149,6 +150,8 @@ export function classifyError(message: string | null | undefined): string | null
   if (/revoked|invalidated|invalid_grant|refresh.*fail|401|unauthorized|credential/.test(m)) return 'credential_invalid'
   return 'other'
 }
+
+const CANDY_TIMEOUT_MS = 180_000
 
 export class Sub2apiClient {
   private readonly timeoutMs: number
@@ -520,44 +523,44 @@ export class Sub2apiClient {
       .map((p) => ({ id: p.id, name: p.pelican_config?.rule_name || '质量计划', account: p.account_id }))
   }
 
-  /** 质量接口使用裸 JSON。新号缺计划时只复制策略明确指定的计划。 */
-  async queueQuality(account: string, template: number) {
+  /** 账号缺少长期监控计划时复制指定计划；不触发检测。质量接口使用裸 JSON。 */
+  async ensureQualityPlan(account: string, template: number): Promise<void> {
     const plans = await this.qualityPlans()
-    const existing = plans.filter((p) => p.enabled && String(p.account_id) === account)
-    if (existing.length > 1) throw Error('质量计划不唯一')
-    let plan = existing[0]?.id
-    if (!plan) {
-      const source = plans.find((p) => p.enabled && p.id === template)
-      if (!source?.pelican_config?.quality || plans.some((p) => String(p.account_id) === account))
-        throw Error('没有可用质量计划')
-      const { pelican_config, model_id, cron_expression, max_results, auto_recover } = source
-      const created = (await this.mustCall('/scheduled-test-plans', '创建质量计划', {
-        method: 'POST',
-        body: JSON.stringify({
-          account_id: Number(account),
-          enabled: true,
-          pelican_config,
-          model_id,
-          cron_expression,
-          max_results,
-          auto_recover,
-        }),
-      })) as unknown as { id: number; account_id: number }
-      if (String(created.account_id) !== account) throw Error('计划归属异常')
-      plan = created.id
-    }
-    if (!Number.isSafeInteger(plan) || plan <= 0) throw Error('无效计划')
-    const old = (await this.mustCall(
-      '/scheduled-test-plans/' + plan + '/results?limit=1&include_content=false',
-      '查询上次检测',
-    )) as unknown as { id: number }[] | null
-    if (old !== null && !Array.isArray(old)) throw Error('结果格式异常')
-    const baseline = old?.[0]?.id ?? 0
-    const ack = await this.mustCall('/account-quality-plans/' + plan + '/run', '触发检测', { method: 'POST' })
-    if (ack.message !== 'queued') throw Error('检测未入队')
-    return { plan, baseline }
+    if (plans.some((p) => p.enabled && String(p.account_id) === account)) return
+    const source = plans.find((p) => p.enabled && p.id === template)
+    if (!source?.pelican_config?.quality || plans.some((p) => String(p.account_id) === account))
+      throw Error('没有可用质量计划')
+    const { pelican_config, model_id, cron_expression, max_results, auto_recover } = source
+    const created = (await this.mustCall('/scheduled-test-plans', '创建质量计划', {
+      method: 'POST',
+      body: JSON.stringify({
+        account_id: Number(account),
+        enabled: true,
+        pelican_config,
+        model_id,
+        cron_expression,
+        max_results,
+        auto_recover,
+      }),
+    })) as unknown as { account_id: number }
+    if (String(created.account_id) !== account) throw Error('计划归属异常')
   }
 
+  /** 立即检测一个账号：先跑探针，满血后再测糖果题。两个接口都不执行降智处置。 */
+  async checkQuality(account: string): Promise<QualityVerdict> {
+    const probe = await this.mustCall(`/accounts/${account}/state-probe`, '探针测试', { method: 'POST', body: '{}' })
+    const verdict = (probe.data as { verdict?: string } | undefined)?.verdict
+    if (verdict === 'degraded') return 'fail'
+    if (verdict !== 'healthy') return 'unknown'
+    const res = await this.fetchImpl(`${this.baseUrl}${API}/accounts/${account}/pelican-test`, {
+      method: 'POST',
+      headers: { 'x-api-key': this.adminKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model_id: CANDY_MODEL, prompt: CANDY_PROMPT, prompt_mode: 'custom', mode: 'default', reasoning_effort: 'medium' }),
+      signal: AbortSignal.timeout(CANDY_TIMEOUT_MS),
+    })
+    if (!res.ok) throw new Error(`题目测试失败：HTTP ${res.status}`)
+    return judgeCandy(await res.text())
+  }
   /**
    * 等账号的质量计划出现后，立即触发一次检测，返回触发的计划数。
    * 计划由 sub2api 的检测模板每分钟同步创建，首次检测要等 cron 的下一个时间点，所以这里主动触发。
@@ -580,40 +583,6 @@ export class Sub2apiClient {
       if (Date.now() + opts.pollMs > deadline) return 0
       await new Promise((r) => setTimeout(r, opts.pollMs).unref())
     }
-  }
-
-  async qualityResult(account: string, check: { plan: number; baseline: number }): Promise<'pending' | 'pass' | 'fail'> {
-    let cursor = 0
-    for (let page = 0; page < 10; page++) {
-      const history = (await this.mustCall('/account-quality-results?before_id=' + cursor, '查询质量结果')) as unknown as {
-        items?: {
-          id: number
-          plan_id: number
-          account_id: number
-          status: string
-          result_ids: number[]
-          total_count: number
-          skipped_count: number
-        }[]
-        next_cursor?: number
-      }
-      const row = history.items?.find(
-        (r) => String(r.account_id) === account && r.plan_id === check.plan && r.id > check.baseline,
-      )
-      if (row) {
-        if (
-          !row.total_count ||
-          !row.result_ids?.length ||
-          row.result_ids.some((id) => id <= check.baseline) ||
-          row.result_ids.length < row.total_count + (row.skipped_count ?? 0)
-        )
-          return 'pending'
-        return row.status === 'success' ? 'pass' : row.status === 'failed' ? 'fail' : 'pending'
-      }
-      if (!history.next_cursor || history.next_cursor <= check.baseline) break
-      cursor = history.next_cursor
-    }
-    return 'pending'
   }
 
   /** 读取一个只读的运维监控接口（GET /ops/<path>），返回 data 字段。失败时抛出异常。 */

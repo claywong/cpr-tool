@@ -42,8 +42,6 @@ export interface Settings {
 }
 const defaults: Settings = { enabled: false, dryRun: true, interval: 60, budget: 500, rules: [] }
 /** 自动核查适用的人工核对原因。店铺已关闭订单和金额不符不在其中。 */
-// 新账号的质量计划由 Sub2API 检测模板每分钟同步创建。导入后最多等 3 分钟，计划出现后再触发质检。
-const PLAN_WAIT_MS = 180000
 const RECHECKABLE = /人工验证|交付格式异常|付款后发货或导入等待超时|未确认支付或发货|同邮箱账号|本地账号重复/
 type State = 'creating' | 'waiting' | 'paid' | 'importing' | 'testing' | 'review' | 'done' | 'closed'
 interface Purchase {
@@ -67,9 +65,8 @@ interface Purchase {
   message: string
   notified: boolean
   local: number[]
-  checks: { account: string; plan: number; baseline: number }[]
+  checks: { account: string; passed?: boolean }[]
   testingAt?: number
-  importingAt?: number
   remaining?: number
 }
 const active = (o: Purchase) => o.state !== 'done' && o.state !== 'closed'
@@ -357,13 +354,12 @@ export class Restock {
   /**
    * 恢复自动处理。适用两种人工核对订单：
    * - 自动核查（见 RECHECKABLE）：回到等待付款，重新向店铺取货并计时 30 分钟，不重复发飞书通知。
-   * - 账号已取回，但导入、分组核对或触发质量计划失败：回到导入核对，账号已在目标分组时继续质检。
+   * - 账号已取回，但导入或分组核对失败：回到导入核对，账号已在目标分组时继续质检。
    */
   resume(id: string) {
     if (this.running) throw Error('检查中，请稍后再试')
     const o = this.repo.purchases<Purchase>().find((x) => x.id === id)
     if (o?.state === 'review' && o.local?.length && o.message.includes('导入、分组核对')) {
-      o.importingAt = Date.now()
       this.change(o, 'importing', '已恢复，重新核对导入和分组')
       o.notified = true
       this.repo.savePurchase(o, true)
@@ -804,7 +800,6 @@ export class Restock {
       )
       if (addedIds.length !== o.quantity) return this.change(o, 'review', '本地账号重复')
       o.local = addedIds
-      o.importingAt = Date.now()
       this.change(o, 'importing', '正在导入目标分组')
       this.runner.start({ ids: addedIds, purchaseGroup: o.group })
       await this.runner.whenIdle()
@@ -812,47 +807,45 @@ export class Restock {
     if (o.state === 'importing') {
       if (this.runner.currentJobId() !== null) return
       const groups = await this.client.listAccountGroups()
-      let planPending = false
       for (const id of o.local) {
         const view = this.repo.getView(id),
           account = view?.sub2apiAccountIds
         if (view?.status !== 'imported' || !account || !groups.get(account)?.some((g) => g.id === o.group)) continue
-        if (!o.checks.some((c) => c.account === account)) {
-          const check = await this.client.queueQuality(account, o.plan).catch(() => null)
-          if (!check) {
-            planPending = true
-            continue
-          }
-          o.checks.push({ ...check, account })
-          this.repo.savePurchase(o, true)
-        }
+        if (o.checks.some((c) => c.account === account)) continue
+        // 长期监控计划只用于后续巡检，建不出来不影响本次结果。
+        await this.client
+          .ensureQualityPlan(account, o.plan)
+          .catch((e) => this.log.warn({ order: o.id, account, error: errText(e) }, '创建监控计划失败'))
+        o.checks.push({ account })
       }
-      // 账号已在目标分组但质量计划还没建好：留在导入核对，下一轮重试，超过 3 分钟才转人工。
-      if (planPending && Date.now() - (o.importingAt ?? Date.now()) < PLAN_WAIT_MS) {
-        if (!o.importingAt) {
-          o.importingAt = Date.now()
-          this.repo.savePurchase(o, true)
-        }
-        return
-      }
-      if (!o.checks.length) return this.change(o, 'review', '导入、分组核对或触发质量计划失败，请检查')
+      if (!o.checks.length) return this.change(o, 'review', '导入、分组核对失败，请检查')
       o.testingAt = Date.now()
-      this.change(o, 'testing', '等待本次质量检测')
-      return
+      this.change(o, 'testing', '正在检测账号')
     }
-    if (o.state === 'testing') {
-      const failed: string[] = []
-      let pending = false
-      for (const c of o.checks) {
-        const result = await this.client.qualityResult(c.account, c)
-        if (result === 'fail') failed.push(c.account)
-        if (result === 'pending') pending = true
-      }
-      if (failed.length) this.change(o, 'review', '质量检测失败，请核对降智及售后，账号 ID ' + failed.join(','))
-      else if (!pending && o.checks.length < o.quantity)
-        this.change(o, 'review', '仅 ' + o.checks.length + '/' + o.quantity + ' 个通过检测，请核对导入和质量计划')
-      else if (!pending && o.checks.length === o.quantity) this.change(o, 'done', '导入及质量检测通过')
-      else if (Date.now() - (o.testingAt ?? o.created) > 300000) this.change(o, 'review', '质检超时，请及时核对售后')
-    }
+    if (o.state === 'testing') await this.verify(o)
+  }
+
+  /** 对订单内未通过的账号做即时检测；无法判断的下一轮重试，超过 5 分钟转人工。 */
+  private async verify(o: Purchase) {
+    const failed: string[] = []
+    await Promise.all(
+      o.checks
+        .filter((c) => !c.passed)
+        .map(async (c) => {
+          const verdict = await this.client.checkQuality(c.account).catch((e) => {
+            this.log.warn({ order: o.id, account: c.account, error: errText(e) }, '账号检测请求失败')
+            return 'unknown' as const
+          })
+          if (verdict === 'pass') c.passed = true
+          if (verdict === 'fail') failed.push(c.account)
+        }),
+    )
+    this.repo.savePurchase(o, true)
+    const pending = o.checks.some((c) => !c.passed)
+    if (failed.length) this.change(o, 'review', '质量检测失败，请核对降智及售后，账号 ID ' + failed.join(','))
+    else if (!pending && o.checks.length < o.quantity)
+      this.change(o, 'review', '仅 ' + o.checks.length + '/' + o.quantity + ' 个通过检测，请核对导入')
+    else if (!pending) this.change(o, 'done', '导入及质量检测通过')
+    else if (Date.now() - (o.testingAt ?? o.created) > 300000) this.change(o, 'review', '质检超时，请及时核对售后')
   }
 }

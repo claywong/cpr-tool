@@ -503,7 +503,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
             </n-card>
             <span class="muted"
               >每单重扫全店。优先低价，同价优先质保长、库存多的商品。整单金额允许上下浮动
-              5%，仍受最高单价和每日预算限制。新账号缺少质量计划时，系统复制指定计划。若选择「仅用账号已有计划」，缺少计划时会通知人工核对。关闭补货后仍跟踪原订单。</span
+              5%，仍受最高单价和每日预算限制。导入后立即用探针和糖果题检测账号。新账号缺少长期监控计划时，系统复制指定计划。关闭补货后仍跟踪原订单。</span
             >
             <n-space align="center">
               <n-button @click="add">添加分组</n-button>

@@ -223,8 +223,9 @@ export interface JobItem { accountId: number; email: string; status: AccountStat
 export interface Job { id: number; status: 'running' | 'finished' | 'stopped'; total: number; items: JobItem[] }
 
 const TOKEN_KEY = 'cprToolToken'
-export const getToken = (): string => sessionStorage.getItem(TOKEN_KEY) ?? ''
-export const setToken = (t: string): void => sessionStorage.setItem(TOKEN_KEY, t)
+// 存 localStorage：同一浏览器只需输入一次，关闭标签页后仍保留。
+export const getToken = (): string => localStorage.getItem(TOKEN_KEY) ?? ''
+export const setToken = (t: string): void => localStorage.setItem(TOKEN_KEY, t)
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {

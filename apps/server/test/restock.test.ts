@@ -8,6 +8,7 @@ import { Restock, carRank, kickMinutes, weeklyExhausted, withPicks, type Setting
 import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
 import { stubAuthSite } from './fake-auth-site'
 import { Sub2apiClient } from '../src/clients/sub2api-client'
+import { judgeCandy } from '../src/clients/quality-check'
 import { JobRunner } from '../src/services/job-runner'
 import { ImportSettingsService } from '../src/services/import-settings'
 import { Repository } from '../src/db/repository'
@@ -113,14 +114,14 @@ it('同组不重复下单，逐单重新选品，付款后只导入 Team，检�
   await service.tick()
   expect(shop.buy).toHaveBeenCalledTimes(1)
   shop.delivery.mockResolvedValueOnce(['multi@example.org----pw----MFA'])
-  const trigger = vi.spyOn(client, 'queueQuality').mockResolvedValue({ plan: 10, baseline: 1 })
-  vi.spyOn(client, 'qualityResult').mockResolvedValueOnce('pending').mockResolvedValue('pass')
+  const trigger = vi.spyOn(client, 'checkQuality').mockResolvedValue('pass')
+  trigger.mockResolvedValueOnce('unknown').mockResolvedValueOnce('unknown')
   await service.tick()
   await runner.whenIdle()
   await service.tick()
   expect(fake.accounts).toHaveLength(1)
   expect(fake.accounts[0].group_ids).toEqual([2])
-  expect(trigger).toHaveBeenCalledTimes(1)
+  expect(trigger).toHaveBeenCalledTimes(2)
   expect(service.view().orders[0].state).toBe('testing')
   shop.catalog.mockResolvedValueOnce([{ ...product, key: 'new' }])
   shop.buy.mockResolvedValueOnce({ ...order, trade: '002' })
@@ -162,44 +163,33 @@ it('无效配置不能覆盖策略', () => {
   expect(() => service.save({ ...cfg, budget: -10 })).toThrow()
 })
 
-it('已有的历史结果不能用于本次质检，新计划继承指定模板', async () => {
+it('缺少监控计划时复制指定模板，且不触发检测', async () => {
+  const calls: string[] = []
   const http = vi.fn(async (url: any, init: any) => {
+    calls.push(url)
     if (url.endsWith('/account-quality-plans'))
-      return Response.json([
-        {
-          id: 9,
-          account_id: 3,
-          enabled: true,
-          pelican_config: { quality: { action: 'observe_only' } },
-          cron_expression: '0 * * * *',
-        },
-      ])
-    if (url.endsWith('/scheduled-test-plans')) {
-      expect(JSON.parse(init.body).account_id).toBe(22)
-      return Response.json({ id: 15, account_id: 22 })
-    }
-    if (url.endsWith('/15/run')) return Response.json({ message: 'queued' })
-    if (url.includes('/15/results')) return Response.json([{ id: 101 }])
-    return Response.json({
-      items: [{ id: 101, account_id: 22, plan_id: 15, status: 'success', total_count: 1, result_ids: [101] }],
-    })
+      return Response.json([{ id: 9, account_id: 3, enabled: true, pelican_config: { quality: {} } }])
+    expect(JSON.parse(init.body).account_id).toBe(22)
+    return Response.json({ id: 15, account_id: 22 })
   })
-  const sub = new Sub2apiClient('https://test.local', 'key', { fetchImpl: http })
-  const check = await sub.queueQuality('22', 9)
-  expect(check.plan).toBe(15)
-  expect(await sub.qualityResult('22', check)).toBe('pending')
+  await new Sub2apiClient('https://test.local', 'key', { fetchImpl: http }).ensureQualityPlan('22', 9)
+  expect(calls.some((url) => url.endsWith('/run'))).toBe(false)
+  expect(calls).toHaveLength(2)
 })
 
-it('账号已有质量计划但从未有检测结果（结果接口返回 null）时，仍可触发检测', async () => {
+it('即时检测：探针降智时不再测题，满血后按糖果题判定', async () => {
+  let verdict = 'degraded'
   const http = vi.fn(async (url: any) => {
-    if (url.endsWith('/account-quality-plans')) return Response.json([{ id: 9, account_id: 22, enabled: true }])
-    if (url.endsWith('/scheduled-test-plans')) return Response.json([{ id: 9, account_id: 22, enabled: true }])
-    if (url.includes('/9/results')) return new Response('null', { headers: { 'Content-Type': 'application/json' } })
-    if (url.endsWith('/9/run')) return Response.json({ message: 'queued' })
-    throw Error('unexpected ' + url)
+    if (url.endsWith('/state-probe')) return Response.json({ code: 0, data: { verdict } })
+    return new Response('data: {"type":"content","text":"21"}\ndata: {"type":"test_complete","success":true}\n')
   })
   const sub = new Sub2apiClient('https://test.local', 'key', { fetchImpl: http })
-  await expect(sub.queueQuality('22', 0)).resolves.toEqual({ plan: 9, baseline: 0 })
+  expect(await sub.checkQuality('22')).toBe('fail')
+  expect(http).toHaveBeenCalledTimes(1)
+  verdict = 'inconclusive'
+  expect(await sub.checkQuality('22')).toBe('unknown')
+  verdict = 'healthy'
+  expect(await sub.checkQuality('22')).toBe('pass')
 })
 
 it('管理 API 默认禁用，验证参数并保存模拟策略', async () => {
@@ -370,8 +360,7 @@ it('不同分组各查一次，通知失败重试不重下，金额不一致禁�
 it('拆单后达到最低值但未到目标，继续重新选品，达标后停止', async () => {
   service.save({ ...cfg, rules: [{ ...cfg.rules[0], min: 1, target: 2 }] })
   shop.delivery.mockResolvedValueOnce(['bizonly@example.org----pw----MFA'])
-  vi.spyOn(client, 'queueQuality').mockResolvedValue({ plan: 10, baseline: 0 })
-  vi.spyOn(client, 'qualityResult').mockResolvedValue('pass')
+  vi.spyOn(client, 'checkQuality').mockResolvedValue('pass')
   await service.tick()
   await service.tick()
   await service.tick()
@@ -393,8 +382,7 @@ it('拆单后达到最低值但未到目标，继续重新选品，达标后停�
 })
 it('检测失败告警、锁住分组并隐藏密钥', async () => {
   shop.delivery.mockResolvedValueOnce(['bizonly@example.org----UNIQUE_PW----UNIQUE_MFA'])
-  vi.spyOn(client, 'queueQuality').mockResolvedValue({ plan: 10, baseline: 0 })
-  vi.spyOn(client, 'qualityResult').mockResolvedValue('fail')
+  vi.spyOn(client, 'checkQuality').mockResolvedValue('fail')
   for (let i = 0; i < 4; i++) await service.tick()
   expect(service.view().orders[0].state).toBe('review')
   expect(shop.buy).toHaveBeenCalledTimes(1)
@@ -402,30 +390,24 @@ it('检测失败告警、锁住分组并隐藏密钥', async () => {
   expect(JSON.stringify([bot.send.mock.calls, service.view()])).not.toContain('UNIQUE_')
 })
 
-it('导入后质量计划尚未创建时留在导入核对，计划出现后继续质检', async () => {
+it('账号持续无法判断超过 5 分钟时转人工核对', async () => {
   shop.delivery.mockResolvedValueOnce(['bizonly@example.org----pw----MFA'])
-  const queue = vi
-    .spyOn(client, 'queueQuality')
-    .mockRejectedValueOnce(Error('没有可用质量计划'))
-    .mockResolvedValue({ plan: 10, baseline: 0 })
-  vi.spyOn(client, 'qualityResult').mockResolvedValue('pass')
-  for (let i = 0; i < 6 && queue.mock.calls.length < 1; i++) await service.tick()
-  expect(queue).toHaveBeenCalledTimes(1)
-  expect(service.view().orders[0].state).toBe('importing')
-  await service.tick()
-  expect(queue).toHaveBeenCalledTimes(2)
-  expect(service.view().orders[0].state).toBe('testing')
-})
-
-it('质量计划超过 3 分钟仍未创建时转人工核对', async () => {
-  shop.delivery.mockResolvedValueOnce(['bizonly@example.org----pw----MFA'])
-  vi.spyOn(client, 'queueQuality').mockRejectedValue(Error('没有可用质量计划'))
+  vi.spyOn(client, 'checkQuality').mockRejectedValue(Error('HTTP 502'))
   for (let i = 0; i < 3; i++) await service.tick()
   const stored = repo.purchases<any>(true)[0]
-  expect(stored.state).toBe('importing')
-  repo.savePurchase({ ...stored, importingAt: Date.now() - 181000 }, true)
+  expect(stored.state).toBe('testing')
+  repo.savePurchase({ ...stored, testingAt: Date.now() - 301000 }, true)
   await service.tick()
-  expect(service.view().orders[0]).toMatchObject({ state: 'review', message: expect.stringContaining('质量计划失败') })
+  expect(service.view().orders[0]).toMatchObject({ state: 'review', message: expect.stringContaining('质检超时') })
+})
+
+it('题目回答按 21 判定，流未成功结束时无法判断', () => {
+  const sse = (text: string, success = true) =>
+    `data: {"type":"content","text":"${text}"}\n\ndata: {"type":"test_complete","success":${success}}\n`
+  expect(judgeCandy(sse('21'))).toBe('pass')
+  expect(judgeCandy(sse('29'))).toBe('fail')
+  expect(judgeCandy(sse('21', false))).toBe('unknown')
+  expect(judgeCandy('')).toBe('unknown')
 })
 
 it('新账号质量计划列表不返回模板内容或账号机密', async () => {
@@ -448,8 +430,7 @@ it('部分导入失败时，仍然触发同批成功账号的质量检测', asyn
   service.save({ ...cfg, rules: [{ ...cfg.rules[0], limit: 2 }] })
   shop.buy.mockResolvedValueOnce({ ...order, amount: 14400 })
   shop.delivery.mockResolvedValueOnce(['fail@example.org----pw----MFA', 'bizonly@example.org----pw----MFA'])
-  const trigger = vi.spyOn(client, 'queueQuality').mockResolvedValue({ plan: 10, baseline: 0 })
-  vi.spyOn(client, 'qualityResult').mockResolvedValue('pass')
+  const trigger = vi.spyOn(client, 'checkQuality').mockResolvedValue('pass')
   await service.tick()
   await service.tick()
   await service.tick()
