@@ -1214,3 +1214,12 @@ describe('店铺清单配置', () => {
     await app.close()
   })
 })
+
+it('时间段目标为 0 时不下单，强制补货忽略时间段', async () => {
+  const windows = [{ days: 'all' as const, start: '00:00', end: '24:00', target: 0 }]
+  service.save({ ...cfg, rules: [{ ...cfg.rules[0], targetConcurrency: 100, windows }] })
+  await service.tick()
+  expect(shop.buy).not.toHaveBeenCalled()
+  expect(service.view().decisions['2'].message).toContain('时间段 全部 00:00–24:00 目标 0')
+  expect(() => service.save({ ...cfg, rules: [{ ...cfg.rules[0], windows }] })).toThrow('时间段无效')
+})

@@ -9,6 +9,7 @@ import { errText, noopLog, type Log } from '../lib/log'
 import { list, obj } from '../lib/raw'
 import type { GuardService } from './guard'
 import type { JobRunner } from './job-runner'
+import { effectiveRule, validWindows, type TimeWindow } from './restock-schedule'
 
 export interface Rule {
   group: string
@@ -20,6 +21,8 @@ export interface Rule {
   limit: number
   price: number
   plan: number
+  /** 仅按并发的规则可用。重叠时取最小目标并发。 */
+  windows?: TimeWindow[]
 }
 /** 下单店铺。列表顺序即优先级，第一项最优先。 */
 export interface ShopConfig extends ShopInfo {
@@ -149,6 +152,8 @@ function validate(s: Settings) {
       !numberIn(r.plan, 0, Number.MAX_SAFE_INTEGER)
     )
       throw Error('分组、数量、计划或单价无效')
+    if (r.windows !== undefined && (!validWindows(r.windows) || (r.windows.length && r.targetConcurrency == null)))
+      throw Error('时间段无效')
   }
 }
 
@@ -302,6 +307,8 @@ export class Restock {
       products: this.products,
       lastScan: this.lastScan,
       decisions: this.decisions,
+      // 当前由时间段决定的目标，供页面显示。
+      schedule: Object.fromEntries(this.settings().rules.map((r) => [r.group, effectiveRule(r).note.replace(' · ', '')])),
       spent: orders.filter((o) => o.created >= dayStart() || active(o)).reduce((sum, o) => sum + o.amount, 0),
       orders: orders.map((full) => {
         const { password, checks, local, plan, ...o } = full
@@ -493,7 +500,10 @@ export class Restock {
     for (const r of s.rules) {
       if (this.stopping || revision !== this.version) return
       if (forced ? r.group !== only : !r.enabled) continue
-      const note = (message: string, available?: number) => {
+      // 强制补货忽略时间段。
+      const { rule, note: windowNote } = forced ? { rule: r, note: '' } : effectiveRule(r)
+      const note = (text: string, available?: number) => {
+        const message = text + windowNote
         this.decisions[r.group] = { message, available, at: Date.now() }
         if (this.lastNote.get(r.group) !== message) {
           this.lastNote.set(r.group, message)
@@ -513,7 +523,7 @@ export class Restock {
           product: p,
           quantity: planned,
           message,
-        } = await this.evaluate(r, s.budget, forced)
+        } = await this.evaluate(rule, s.budget, forced)
         if (!p) {
           if (available >= target && !forced) this.split(r.group, 0)
           note(message, available)
@@ -536,8 +546,8 @@ export class Restock {
           '已选商品，准备下单',
         )
         const checkout = await this.shop.prepare(p, planned, this.contact)
-        const fresh = await this.inventory(r)
-        const quantity = forced ? planned : Math.min(planned, this.missing(r, fresh.available))
+        const fresh = await this.inventory(rule)
+        const quantity = forced ? planned : Math.min(planned, this.missing(rule, fresh.available))
         if ((!forced && fresh.available >= threshold) || quantity < p.min) {
           note('缺口变化，本轮跳过' + fresh.qualityNote, fresh.available)
           continue
@@ -553,7 +563,7 @@ export class Restock {
           title: p.title,
           quantity,
           remaining:
-            forced || r.targetConcurrency != null ? 0 : Math.min(target - available, target - fresh.available) - quantity,
+            forced || rule.targetConcurrency != null ? 0 : Math.min(target - available, target - fresh.available) - quantity,
           price: p.price,
           amount: p.price * quantity,
           minutes: p.minutes,
@@ -628,7 +638,9 @@ export class Restock {
 
   async preview(rule: Rule, budget: number) {
     validate({ ...defaults, budget, rules: [rule] })
-    return this.evaluate(rule, budget)
+    const effective = effectiveRule(rule)
+    const result = await this.evaluate(effective.rule, budget)
+    return { ...result, message: result.message + effective.note }
   }
 
   private async evaluate(r: Rule, budget: number, forced = false) {

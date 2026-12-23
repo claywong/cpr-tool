@@ -19,6 +19,7 @@ import {
 import { api, request, type Sub2apiGroup } from '../api/client'
 import { confirmDialog, notify } from '../lib/feedback'
 import { formatCst } from '../lib-time'
+import RestockWindows, { type TimeWindow } from '../components/RestockWindows.vue'
 
 interface Rule {
   group: string
@@ -30,6 +31,7 @@ interface Rule {
   limit: number
   price: number
   plan: number
+  windows?: TimeWindow[]
 }
 interface ShopConfig {
   token: string
@@ -88,6 +90,7 @@ interface Status {
   products: Product[]
   lastScan: number
   decisions: Record<string, { available?: number; message: string; at: number }>
+  schedule: Record<string, string>
 }
 interface Preview {
   available: number
@@ -328,6 +331,10 @@ async function force(rule: Rule) {
     busy.value = false
   }
 }
+function setTrigger(rule: Rule, mode: string) {
+  rule.targetConcurrency = mode === 'capacity' ? 100 : null
+  if (mode !== 'capacity') delete rule.windows
+}
 function add() {
   const g = groups.value.find((g) => g.enabled && !draft.value?.rules.some((r) => r.group === g.id))
   if (!g) return notify.warning('没有更多可选分组')
@@ -463,7 +470,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
                         { label: '按并发', value: 'capacity' },
                         { label: '按账号数', value: 'count' },
                       ]"
-                      @update:value="r.targetConcurrency = $event === 'capacity' ? 100 : null"
+                      @update:value="setTrigger(r, $event)"
                     />
                   </div>
                   <div v-if="r.targetConcurrency != null">
@@ -484,6 +491,11 @@ onBeforeUnmount(() => window.clearInterval(timer))
                   <div>最高单价（元）<n-input-number v-model:value="r.price" :min="0.01" :precision="2" /></div>
                   <div>新账号质量计划<n-select v-model:value="r.plan" filterable :options="sources" /></div>
                 </div>
+                <RestockWindows
+                  v-if="r.targetConcurrency != null"
+                  v-model="r.windows"
+                  :current="dirty ? '' : info.schedule[r.group]"
+                />
                 <div v-if="r.targetConcurrency != null" class="muted">
                   可用账号并发上限之和低于目标时触发。{{
                     info.perAccount ? '每个新账号按 ' + info.perAccount + ' 并发估算。' : '未指定新账号并发，每次先买一个。'
