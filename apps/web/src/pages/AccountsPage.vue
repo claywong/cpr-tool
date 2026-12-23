@@ -7,6 +7,7 @@ import DeleteAccountsModal from '../components/DeleteAccountsModal.vue'
 import EditPlanModal from '../components/EditPlanModal.vue'
 import ImportDrawer from '../components/ImportDrawer.vue'
 import { confirmDialog, notify } from '../lib/feedback'
+import { formatCst } from '../lib-time'
 import { formatDateTime, formatPrice, remainingText } from '../lib/plans'
 import { ACCOUNT_STATUS_LABEL, ACCOUNT_STATUS_TAG } from '../lib/status'
 import { appState, bump, locked } from '../stores/appState'
@@ -131,6 +132,7 @@ const columns = computed<DataTableColumns<Account>>(() => [
     render: (a) => a.orderNo ?? '—',
   },
   { title: '次数', key: 'attempts', width: 60 },
+  { title: '创建时间', key: 'createdAt', width: 170, render: (a) => h('span', { class: 'muted' }, formatCst(a.createdAt)) },
   {
     title: '最近错误', key: 'error', minWidth: 140,
     render: (a) => h('div', null, [
@@ -175,7 +177,7 @@ onBeforeUnmount(() => { window.clearInterval(poll); window.clearTimeout(searchTi
     </n-space>
 
     <n-data-table
-      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Account) => a.id" :scroll-x="1220"
+      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Account) => a.id" :scroll-x="1390"
       v-model:checked-row-keys="checked as never" :bordered="false"
       :pagination="{ page: query.page, pageSize: PAGE_SIZE, itemCount: total, showQuickJumper: true, prefix: ({ itemCount }) => `共 ${itemCount} 条` }"
       @update:page="setQuery({ page: $event })"
