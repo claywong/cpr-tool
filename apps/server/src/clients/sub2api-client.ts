@@ -153,6 +153,12 @@ export function classifyError(message: string | null | undefined): string | null
 
 const CANDY_TIMEOUT_MS = 180_000
 
+export interface QualityRecord {
+  /** 检测开始时间，毫秒时间戳 */
+  at: number
+  degraded: boolean
+}
+
 export class Sub2apiClient {
   private readonly timeoutMs: number
   private readonly retries: number
@@ -533,6 +539,23 @@ export class Sub2apiClient {
     }[]
     if (!Array.isArray(plans)) throw Error('质量计划格式错误')
     return plans
+  }
+
+  /** 账号在 since 之后完成的质量检测记录。只有判题「答案不符」算降智，上游报错不算。 */
+  async qualityRecords(account: string, since: number): Promise<QualityRecord[]> {
+    const plans = (await this.qualityPlans()).filter((p) => String(p.account_id) === account && p.pelican_config?.quality)
+    const records: QualityRecord[] = []
+    for (const p of plans) {
+      const body = (await this.mustCall(`/scheduled-test-plans/${p.id}/results?limit=20`, '查询检测结果')) as unknown
+      const rows = (Array.isArray(body) ? body : (body as { data?: unknown }).data) as Record<string, string>[] | undefined
+      if (!Array.isArray(rows)) throw Error('检测结果格式错误')
+      for (const r of rows) {
+        const at = Date.parse(r.started_at)
+        if (!(at >= since)) continue
+        records.push({ at, degraded: r.status === 'failed' && r.error_message === 'answer_mismatch' })
+      }
+    }
+    return records.sort((a, b) => b.at - a.at)
   }
 
   async qualitySources() {

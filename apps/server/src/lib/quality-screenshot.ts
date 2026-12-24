@@ -1,0 +1,58 @@
+/**
+ * 打开 sub2api 后台「质量运维」，截取指定账号某一轮检测的详情抽屉。
+ * 用管理密钥读取页面数据：只给本站的 GET 管理接口加密钥，其他请求不发往后端写接口。
+ *
+ * @author wangzhong
+ */
+import { chromium } from 'playwright'
+import type { Capture } from '../services/complaint'
+
+const user = { id: 1, email: 'admin@local', username: 'admin', role: 'admin', status: 'active', balance: 0, concurrency: 1 }
+
+/** 页面按北京时间显示检测开始时间，用它定位记录行。 */
+export const roundLabel = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+
+export function qualityScreenshot(baseUrl: string, adminKey: string): Capture {
+  return async (account, record) => {
+    const browser = await chromium.launch()
+    try {
+      const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, locale: 'zh-CN', timezoneId: 'Asia/Shanghai' })
+      await context.addInitScript((u) => {
+        localStorage.setItem('auth_token', 'readonly')
+        localStorage.setItem('auth_user', JSON.stringify(u))
+        localStorage.setItem('sub2api_locale', 'zh')
+      }, user)
+      await context.route(baseUrl + '/api/v1/**', async (route) => {
+        const request = route.request()
+        const path = new URL(request.url()).pathname
+        if (path.endsWith('/auth/me')) return route.fulfill({ json: { code: 0, data: user } })
+        if (path.includes('/settings/public')) return route.continue()
+        if (path.includes('/admin/') && request.method() === 'GET')
+          return route.continue({ headers: { ...request.headers(), authorization: '', 'x-api-key': adminKey } })
+        return route.fulfill({ json: { code: 0, data: {} } })
+      })
+      const page = await context.newPage()
+      page.setDefaultTimeout(20000)
+      await page.goto(baseUrl + '/admin/account-quality', { waitUntil: 'networkidle', timeout: 60000 })
+      await page.keyboard.press('Escape') // 关闭新手引导
+      await page.getByPlaceholder('搜索账号、模型或规则编号').fill(account.label)
+      await page.getByText(account.label).first().click()
+      await page
+        .locator('tr, li, article, [class*=operation]')
+        .filter({ hasText: roundLabel(record.at) })
+        .filter({ hasText: '详情' })
+        .last()
+        .getByText('详情')
+        .first()
+        .click()
+      // 抽屉里必须是这个账号的失败回答，否则不截图。
+      await page.getByText('检测轮次详情').waitFor()
+      await page.getByText('实际回答').waitFor()
+      await page.getByText('答案不符').first().waitFor()
+      await page.waitForTimeout(500)
+      return await page.screenshot({ type: 'png', clip: { x: 448, y: 0, width: 1152, height: 760 } })
+    } finally {
+      await browser.close()
+    }
+  }
+}

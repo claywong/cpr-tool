@@ -1,4 +1,4 @@
-import { renderEvidence } from './lib/evidence-image'
+import { qualityScreenshot } from './lib/quality-screenshot'
 import { Complainant } from './services/complaint'
 import { Restock } from './services/restock'
 import { Feishu } from './clients/feishu'
@@ -115,7 +115,7 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
   const { complaintEmail, complaintPassword } = config.restock ?? {}
   const complainant =
     complaintEmail && complaintPassword
-      ? new Complainant(client, shop, { email: complaintEmail, password: complaintPassword }, renderEvidence, logs.wrap(app.log.child({ module: 'complaint' }), 'complaint'))
+      ? new Complainant(client, shop, { email: complaintEmail, password: complaintPassword }, qualityScreenshot(config.sub2apiUrl, config.sub2apiAdminKey), logs.wrap(app.log.child({ module: 'complaint' }), 'complaint'))
       : undefined
   const restock = new Restock(repo, client, runner, shop, feishu, config.restock?.contact ?? '', logs.wrap(app.log.child({ module: 'restock' }), 'restock'), guard, complainant)
   registerRestockApi(app, restock, logs)

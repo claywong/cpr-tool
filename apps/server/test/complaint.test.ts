@@ -1,35 +1,47 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Shop } from '../src/clients/ldxp-shop'
-import { evidenceHtml } from '../src/lib/evidence-image'
-import { Complainant } from '../src/services/complaint'
+import type { QualityRecord } from '../src/clients/sub2api-client'
+import { roundLabel } from '../src/lib/quality-screenshot'
+import { COMPLAINT_CONTENT, Complainant } from '../src/services/complaint'
 
-const order = { id: 'o1', trade: 'T001', password: 'p' }
+const order = { id: 'o1', trade: 'T001', password: 'p', created: 1000 }
 const accounts = [{ id: '7', label: 'a@example.org' }]
 const notice = { email: 'me@example.org', password: '000000' }
+const record = (degraded: boolean): QualityRecord => ({ at: 2000, degraded })
 
-function setup(verdict: 'pass' | 'fail' | 'unknown') {
-  const client = { candyTest: vi.fn(async () => ({ verdict, answer: '29' })) }
+function setup(...rounds: QualityRecord[][]) {
+  const qualityRecords = vi.fn(async () => rounds[rounds.length - 1])
+  for (const r of rounds) qualityRecords.mockResolvedValueOnce(r)
+  const client = { qualityRecords, runQualityWhenPlanned: vi.fn(async () => 1) }
   const shop = { complain: vi.fn(async () => 'submitted' as const) }
-  const render = vi.fn(async () => Buffer.from('png'))
-  return { shop, render, service: new Complainant(client, shop, notice, render) }
+  const capture = vi.fn(async () => Buffer.from('png'))
+  return { client, shop, capture, service: new Complainant(client, shop, notice, capture, undefined, { timeoutMs: 50, pollMs: 1 }) }
 }
 
-it('复测答错时带截图提交', async () => {
-  const { service, shop, render } = setup('fail')
+it('已有降智记录时直接截图提交，内容固定', async () => {
+  const { service, shop, client, capture } = setup([record(true)])
   expect(await service.file(order, accounts)).toBe('；已自动提交售后')
-  expect(render).toHaveBeenCalledWith(expect.objectContaining({ account: 'a@example.org', answer: '29' }))
-  expect(shop.complain).toHaveBeenCalledWith(order, expect.objectContaining({ ...notice, images: [Buffer.from('png')] }))
+  expect(client.runQualityWhenPlanned).not.toHaveBeenCalled()
+  expect(capture).toHaveBeenCalledWith(accounts[0], record(true))
+  expect(shop.complain).toHaveBeenCalledWith(order, { content: COMPLAINT_CONTENT, ...notice, images: [Buffer.from('png')] })
+  expect(COMPLAINT_CONTENT).toBe('质保时间内降智')
 })
-it.each(['pass', 'unknown'] as const)('复测结果 %s 时不提交', async (verdict) => {
-  const { service, shop } = setup(verdict)
+it('没有记录时触发检测，新结果降智才提交', async () => {
+  const { service, client } = setup([], [record(true)])
+  expect(await service.file(order, accounts)).toBe('；已自动提交售后')
+  expect(client.runQualityWhenPlanned).toHaveBeenCalledTimes(1)
+})
+it.each([[[record(false)]], [[]]])('没有答案不符的记录时不提交 %#', async (rows) => {
+  const { service, shop } = setup(rows)
   expect(await service.file(order, accounts)).toContain('未提交')
   expect(shop.complain).not.toHaveBeenCalled()
 })
 it('提交失败时转人工，不抛出', async () => {
-  const { service, shop } = setup('fail')
+  const { service, shop } = setup([record(true)])
   shop.complain.mockRejectedValueOnce(Error('查询密码错误'))
   expect(await service.file(order, accounts)).toContain('请手动提交')
 })
+it('记录行时间按北京时间', () => expect(roundLabel(Date.parse('2026-12-24T09:40:10+08:00'))).toBe('09:40:10'))
 
 describe('店铺售后接口', () => {
   function shop(info: Record<string, unknown>) {
@@ -69,7 +81,3 @@ describe('店铺售后接口', () => {
   })
 })
 
-it('截图内容转义模型回答', () => {
-  const html = evidenceHtml({ account: 'a', trade: 't', model: 'm', at: 0, prompt: 'p', answer: '<b>29</b>', expected: '21' })
-  expect(html).toContain('&lt;b&gt;29&lt;/b&gt;')
-})
