@@ -715,10 +715,10 @@ export class Restock {
     const { products, picked, stale } = withPicks(await this.scan(), this.settings().picks!)
     this.noteStale(stale)
     const remaining = Math.round(budget * 100) - this.view().spent
-    // 强制补货不看缺口，数量只受「单次最多」、库存和预算限制。
+    // 强制补货不看缺口，每次固定买 1 个；起购量大于 1 的商品跳过。
     const gap = forced ? Infinity : Math.min(capacityMode ? Infinity : split || target, this.missing(r, available))
     for (const product of products) {
-      const quantity = Math.min(gap, r.limit, product.stock, Math.floor(remaining / product.price))
+      const quantity = Math.min(gap, forced ? 1 : r.limit, product.stock, Math.floor(remaining / product.price))
       if (product.reason || product.minutes < 30 || product.price > Math.round(r.price * 100) || quantity < product.min)
         continue
       return {

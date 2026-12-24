@@ -836,15 +836,18 @@ function capacityRule(targetConcurrency: number, excludeDegraded: boolean) {
   return capacity
 }
 it('强制补货：补货关闭时也下单，只处理指定分组，订单未结时仍可再次下单', async () => {
-  service.save({ ...cfg, enabled: false })
+  // 「单次最多」为 2，强制补货仍只买 1 个。
+  const two = { ...cfg, rules: [{ ...cfg.rules[0], limit: 2 }] }
+  service.save({ ...two, enabled: false })
   await service.tick()
   expect(shop.buy).not.toHaveBeenCalled()
   await expect(service.forceBuy('99')).rejects.toThrow('分组没有补货规则')
   await service.forceBuy('2')
   expect(shop.buy).toHaveBeenCalledTimes(1)
+  expect((shop.buy.mock.calls[0] as unknown[])[1]).toBe(1)
   expect(service.view().orders[0].state).toBe('waiting')
   // 原订单未结：自动检查仍暂停新购，强制补货照常下单。
-  service.save(cfg)
+  service.save(two)
   await service.tick()
   expect(shop.buy).toHaveBeenCalledTimes(1)
   await service.forceBuy('2')

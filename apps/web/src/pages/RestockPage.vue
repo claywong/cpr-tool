@@ -319,7 +319,7 @@ async function force(rule: Rule) {
     !(await confirmDialog({
       title: '强制补货',
       content:
-        '将忽略「启用补货」开关、检查间隔、缺口判断和未结订单，立即为该分组选品' +
+        '将忽略「启用补货」开关、检查间隔、缺口判断和未结订单，立即为该分组选品，每次只买 1 个' +
         (real ? '并创建真实订单。原订单继续跟踪，请勿重复付款。预算和最高单价限制仍然生效。' : '。当前为仅模拟，不会真实下单。'),
       positiveText: '强制补货',
       danger: real,
