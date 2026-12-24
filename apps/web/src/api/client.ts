@@ -129,7 +129,9 @@ export interface GuardTick {
   skippedReason: string | null
 }
 export interface GuardEvent { id: number; at: string; kind: string; email: string | null; reason: string | null; message: string | null }
+export interface SafetySettings { enabled: boolean; autoPause: boolean; threshold: number; windowMinutes: number }
 export interface GuardInfo {
+  safety: { settings: SafetySettings; notifyReady: boolean; lastResult: { at: string; error: string | null } | null }
   settings: GuardSettings
   status: { lastTickAt: string | null; nextTickAt: string | null; running: boolean; lastResult: GuardTick | null }
   events: GuardEvent[]
@@ -269,6 +271,7 @@ export const api = {
   sub2apiOptions: () => request<{ groups: Sub2apiGroup[]; proxies: Sub2apiProxy[] }>('/api/sub2api/options'),
   guard: () => request<GuardInfo>('/api/guard'),
   saveGuard: (g: GuardSettings) => request<GuardSettings>('/api/guard', { method: 'PUT', body: JSON.stringify(g) }),
+  saveSafety: (s: SafetySettings) => request<SafetySettings>('/api/guard/safety', { method: 'PUT', body: JSON.stringify(s) }),
   guardCheck: () => request<GuardTick>('/api/guard/check', { method: 'POST' }),
   board: (range: BoardRange, platform = '') =>
     request<OpsBoard>(`/api/board?range=${range}&platform=${encodeURIComponent(platform)}`),

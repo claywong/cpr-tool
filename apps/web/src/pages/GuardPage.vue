@@ -8,6 +8,7 @@ import { api, type GuardCandidate, type GuardEvent, type GuardInfo, type GuardSe
 import { confirmDialog, notify } from '../lib/feedback'
 import { formatCst } from '../lib-time'
 import { loadSavedSettings, reasonLabel } from '../stores/importSettings'
+import SafetyWatchCard from '../components/SafetyWatchCard.vue'
 
 const info = ref<GuardInfo | null>(null)
 const draft = ref<GuardSettings | null>(null)
@@ -23,7 +24,7 @@ const DECISION: Record<string, string> = {
 }
 const EVENT: Record<string, string> = {
   would_reimport: '干跑：将重新导入', trigger: '触发重新导入', reimported: '重新导入成功', reimport_failed: '重新导入失败',
-  check: '检查完成', alert: '告警', busy: '任务忙，跳过', auto_disabled: '守护已自动关闭（旧版）', repeated_failure: '连续失败告警', error: '检查出错',
+  check: '检查完成', alert: '告警', safety_pause: '安全拦截：已暂停账号', safety_alert: '安全拦截告警', safety_error: '安全拦截监测出错', busy: '任务忙，跳过', auto_disabled: '守护已自动关闭（旧版）', repeated_failure: '连续失败告警', error: '检查出错',
 }
 
 const dirty = computed(() => !!draft.value && !!info.value && JSON.stringify(draft.value) !== JSON.stringify(info.value.settings))
@@ -122,6 +123,8 @@ onBeforeUnmount(() => window.clearInterval(timer))
       </n-space>
     </n-space>
   </n-card>
+
+  <SafetyWatchCard v-if="info" :safety="info.safety" @saved="load" />
 
   <n-card v-if="shown" :title="`最近一次检查（${formatCst(shown.at)}，${shown.mode === 'auto' ? '自动' : '干跑'}）：sub2api 共 ${shown.checked} 个账号，error ${shown.errorCount} 个`">
     <n-alert v-if="shown.skippedReason" type="warning" :show-icon="false" style="margin-bottom: 10px">{{ shown.skippedReason }}</n-alert>

@@ -19,6 +19,7 @@ import { registerApi } from './routes/api'
 import { registerBoardApi } from './routes/board'
 import { registerGuardApi } from './routes/guard'
 import { GuardService } from './services/guard'
+import { SafetyWatch } from './services/safety-watch'
 import { ImportSettingsService } from './services/import-settings'
 import { JobRunner } from './services/job-runner'
 import { proxiedFetch } from './lib/proxy-fetch'
@@ -33,6 +34,7 @@ export interface BuiltApp {
   repo: Repository
   runner: JobRunner
   guard: GuardService
+  safety: SafetyWatch
   restock: Restock
 }
 
@@ -79,6 +81,7 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
 
   const feishu = new Feishu(config.restock ?? {})
   const guard = new GuardService(repo, client, runner, now, feishu.ready ? (text, id) => feishu.send(text, id) : undefined)
+  const safety = new SafetyWatch(repo, client, now, feishu.ready ? (text, id) => feishu.send(text, id, undefined, '安全拦截告警') : undefined)
 
   // D10：设置 TOOL_TOKEN 后，所有 /api/* 要求令牌。读取顺序：X-Tool-Token 头、Bearer 头、?token=（SSE 用）。
   // 前置反向代理可能占用 Authorization 头做 Basic Auth，所以只接受 Bearer 形式，Basic 等其他方案忽略。
@@ -119,7 +122,7 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
       : undefined
   const restock = new Restock(repo, client, runner, shop, feishu, config.restock?.contact ?? '', logs.wrap(app.log.child({ module: 'restock' }), 'restock'), guard, complainant)
   registerRestockApi(app, restock, logs)
-  registerGuardApi(app, guard, repo)
+  registerGuardApi(app, guard, safety, repo)
   registerBoardApi(app, new OpsBoardService(client))
 
   if (existsSync(config.publicDir)) {
@@ -132,8 +135,9 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
 
   app.addHook('onClose', async () => {
     guard.stop()
+    safety.stop()
     await restock.stop()
     repo.close()
   })
-  return { app, repo, runner, guard, restock }
+  return { app, repo, runner, guard, safety, restock }
 }

@@ -376,3 +376,13 @@ cpr-tool/
 - 最近一次检查的摘要存 `settings` 表键 `guardLast`，重启后页面仍显示。事件 `check` 只在服务启动后的第一次检查、或 error 数量与上一轮不同时记录。
 - 定时器：服务启动后每分钟检查是否到点，修改间隔和开关无需重启。
 - 页面：「守护」标签页；「sub2api 账号」的状态列显示 `errorReason` 中文说明。
+
+### 16.4 安全拦截监测
+
+上游账号短时间内集中返回 `Potentially unintended activity` 时告警并暂停调度。实现见 `services/safety-watch.ts`，与 16.1–16.3 的凭据守护相互独立。
+
+- 固定每分钟检查一次，读 `GET /ops/errors`，按账号统计时间窗内的拦截次数。默认 5 分钟内 5 次。默认关闭，开启后默认自动暂停。
+- 暂停用 `POST /accounts/:id/schedulable`。出错分组里没有其他可调度账号时只告警，同一账号 30 分钟内最多通知一次。
+- 不自动恢复调度。暂停之前的报错不再统计。
+- 设置存 `settings` 表键 `safetyWatch`，账号处理记录存 `safetyWatchState`。事件类型 `safety_pause`、`safety_alert`、`safety_error` 写入 `guard_events`。
+- 接口：`PUT /api/guard/safety`；`GET /api/guard` 返回 `safety` 字段。

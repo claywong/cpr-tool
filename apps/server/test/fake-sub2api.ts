@@ -244,6 +244,16 @@ export async function startFakeSub2api(adminKey: string): Promise<FakeSub2api> {
       const items = filtered.slice((page - 1) * pageSize, page * pageSize).map(toDto)
       return ok({ items, total: filtered.length, page, page_size: pageSize, pages: Math.max(1, Math.ceil(filtered.length / pageSize)) })
     }
+    const sched = path.match(/^\/accounts\/(\d+)\/schedulable$/)
+    if (sched && req.method === 'POST') {
+      void readBody(req).then((body) => {
+        const acc = accounts.find((a) => a.id === Number(sched[1]))
+        if (!acc) return send(404, { code: 404, message: '账号不存在' })
+        acc.schedulable = body.schedulable === true
+        ok(toDto(acc))
+      })
+      return
+    }
     if (req.method === 'POST' && path === '/accounts/data') {
       void readBody(req).then((body) => {
         state.importBodies.push(body)

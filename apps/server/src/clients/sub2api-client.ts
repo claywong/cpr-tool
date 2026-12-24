@@ -638,6 +638,11 @@ export class Sub2apiClient {
     return body.data ?? null
   }
 
+  /** 打开或暂停账号的调度。 */
+  async setSchedulable(accountId: string, schedulable: boolean): Promise<void> {
+    await this.mustCall(`/accounts/${accountId}/schedulable`, '修改 sub2api 账号调度', { method: 'POST', body: JSON.stringify({ schedulable }) })
+  }
+
   /** 只修改账号的并发上限。 */
   async setConcurrency(accountId: string, concurrency: number): Promise<void> {
     await this.mustCall(`/accounts/${accountId}`, '修改 sub2api 账号并发', { method: 'PUT', body: JSON.stringify({ concurrency }) })
