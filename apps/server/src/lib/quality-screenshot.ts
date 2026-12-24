@@ -21,6 +21,11 @@ export function qualityScreenshot(baseUrl: string, adminKey: string): Capture {
         localStorage.setItem('auth_token', 'readonly')
         localStorage.setItem('auth_user', JSON.stringify(u))
         localStorage.setItem('sub2api_locale', 'zh')
+        // 新手引导的遮罩会挡住点击，且弹出时间不固定：让页面读到「已看过」。
+        const get = Storage.prototype.getItem
+        Storage.prototype.getItem = function (key: string) {
+          return key.startsWith('admin_guide_') ? 'true' : get.call(this, key)
+        }
       }, user)
       await context.route(baseUrl + '/api/v1/**', async (route) => {
         const request = route.request()
@@ -34,7 +39,6 @@ export function qualityScreenshot(baseUrl: string, adminKey: string): Capture {
       const page = await context.newPage()
       page.setDefaultTimeout(20000)
       await page.goto(baseUrl + '/admin/account-quality', { waitUntil: 'networkidle', timeout: 60000 })
-      await page.keyboard.press('Escape') // 关闭新手引导
       await page.getByPlaceholder('搜索账号、模型或规则编号').fill(account.label)
       await page.getByText(account.label).first().click()
       await page

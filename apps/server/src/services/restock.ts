@@ -46,6 +46,8 @@ export interface Settings {
   budget: number
   /** 质检失败后自动提交售后，缺省开启。另需在 .env 配置邮箱和查询密码。 */
   autoComplaint?: boolean
+  /** 质保期内账号降智率（百分数）超过该值时提交售后，缺省 0：出现一次降智就提交。 */
+  complaintThreshold?: number
   rules: Rule[]
   shops?: ShopConfig[]
   picks?: Chosen[]
@@ -77,6 +79,8 @@ interface Purchase {
   local: number[]
   checks: { account: string; passed?: boolean }[]
   testingAt?: number
+  /** 质保期监控的售后进度：done 表示不再处理；数字是失败次数。 */
+  complaint?: 'done' | number
   remaining?: number
 }
 const active = (o: Purchase) => o.state !== 'done' && o.state !== 'closed'
@@ -98,6 +102,7 @@ function validate(s: Settings) {
     typeof s.enabled !== 'boolean' ||
     typeof s.dryRun !== 'boolean' ||
     (s.autoComplaint !== undefined && typeof s.autoComplaint !== 'boolean') ||
+    (s.complaintThreshold !== undefined && !(typeof s.complaintThreshold === 'number' && s.complaintThreshold >= 0 && s.complaintThreshold < 100)) ||
     !money(s.budget) ||
     !numberIn(s.interval, 30, 86400) ||
     !Array.isArray(s.rules) ||
@@ -286,7 +291,7 @@ export class Restock {
 
   private settings(): Settings {
     const s = this.repo.getSetting<Settings>('restock') ?? defaults
-    return { ...s, autoComplaint: s.autoComplaint ?? true, shops: s.shops ?? defaultShops.map((x) => ({ ...x, enabled: true })), picks: s.picks ?? [] }
+    return { ...s, autoComplaint: s.autoComplaint ?? true, complaintThreshold: s.complaintThreshold ?? 0, shops: s.shops ?? defaultShops.map((x) => ({ ...x, enabled: true })), picks: s.picks ?? [] }
   }
   /** 启用的店铺，按优先级排列。 */
   private activeShops(): ShopInfo[] {
@@ -433,7 +438,7 @@ export class Restock {
     ].join('\n')
     try {
       const title = o.state === 'waiting' ? 'Sub2API 自动补货' : 'Sub2API 自动补货结果'
-      await this.bot.send(text, o.id + '-' + o.state, o.state === 'waiting' ? o.url : undefined, title)
+      await this.bot.send(text, o.id + '-' + o.state + (o.complaint ? '-c' + o.complaint : ''), o.state === 'waiting' ? o.url : undefined, title)
       o.notified = true
       this.repo.savePurchase(o, active(o))
       this.log.info({ order: o.id, trade: o.trade, state: o.state }, '飞书通知已发送')
@@ -498,6 +503,7 @@ export class Restock {
           this.repo.savePurchase(o, true)
         }
       }
+      if (o.state === 'done') await this.watchWarranty(o, s)
       await this.notify(o)
     }
     if (!forced)
@@ -904,6 +910,33 @@ export class Restock {
     if (o.state === 'testing') await this.verify(o)
   }
 
+  /** 已完成订单在质保期内降智率超过阈值时提交售后。提交失败最多试 3 次。 */
+  private async watchWarranty(o: Purchase, s: Settings) {
+    if (!this.complainant || !s.autoComplaint || o.complaint === 'done' || (o.complaint ?? 0) >= 3) return
+    if (Date.now() - o.created > o.minutes * 60000 || !o.checks.length) return
+    try {
+      const perf = await this.client.getAccountPerformance(o.checks.map((c) => c.account))
+      const rates = o.checks.map((c) => ({ id: c.account, rate: Number(perf.get(c.account)?.degradation_percent ?? 0) }))
+      const bad = rates.filter((x) => x.rate > (s.complaintThreshold ?? 0))
+      if (!bad.length) return
+      const views = o.local.map((id) => this.repo.getView(id))
+      const accounts = bad.map(({ id }) => ({ id, label: views.find((v) => v?.sub2apiAccountIds === id)?.email ?? id }))
+      const filed = await this.complainant.file(o, accounts, false)
+      if (filed.status === 'none') return
+      o.complaint = filed.status === 'done' ? 'done' : (o.complaint ?? 0) + 1
+      // 失败时只在第一次和放弃时通知，避免每轮重复。
+      if (o.complaint === 'done' || o.complaint === 1 || o.complaint >= 3) {
+        const rate = Math.max(...bad.map((x) => x.rate)).toFixed(1)
+        o.message = '质保期内降智率 ' + rate + '%' + filed.note
+        o.notified = false
+      }
+      this.repo.savePurchase(o, false)
+      this.log.info({ order: o.id, trade: o.trade, status: filed.status }, '质保期售后：' + filed.note)
+    } catch (e) {
+      this.log.warn({ order: o.id, trade: o.trade, error: errText(e) }, '质保期降智检查失败，下次重试')
+    }
+  }
+
   /** 对订单内未通过的账号做即时检测；无法判断的下一轮重试，超过 5 分钟转人工。 */
   private async verify(o: Purchase) {
     const failed: string[] = []
@@ -924,7 +957,7 @@ export class Restock {
     if (failed.length) {
       const views = o.local.map((id) => this.repo.getView(id))
       const accounts = failed.map((id) => ({ id, label: views.find((v) => v?.sub2apiAccountIds === id)?.email ?? id }))
-      const note = (this.settings().autoComplaint ? await this.complainant?.file(o, accounts) : '') ?? ''
+      const note = (this.settings().autoComplaint ? (await this.complainant?.file(o, accounts))?.note : '') ?? ''
       this.change(o, 'review', '质量检测失败，请核对降智及售后，账号 ID ' + failed.join(',') + note)
     }
     else if (!pending && o.checks.length < o.quantity)

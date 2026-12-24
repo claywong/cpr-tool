@@ -51,6 +51,7 @@ interface Settings {
   enabled: boolean
   dryRun: boolean
   autoComplaint: boolean
+  complaintThreshold: number
   budget: number
   interval: number
   rules: Rule[]
@@ -408,6 +409,14 @@ onBeforeUnmount(() => window.clearInterval(timer))
               <label :title="info.complaintReady ? '质检失败且复测糖果题仍答错时，带截图提交售后' : '需在 .env 配置 RESTOCK_COMPLAINT_EMAIL 和 RESTOCK_COMPLAINT_PASSWORD'"
                 ><n-switch v-model:value="draft.autoComplaint" :disabled="!info.complaintReady" /> 自动售后</label
               >
+              <label title="质保期内账号最近 1 小时降智率超过该值时提交售后。0 表示出现一次降智就提交。"
+                >售后降智率阈值（%）<n-input-number
+                  v-model:value="draft.complaintThreshold"
+                  :min="0"
+                  :max="99"
+                  :disabled="!info.complaintReady || !draft.autoComplaint"
+                  style="width: 110px"
+              /></label>
               <label
                 >检查间隔（秒）<n-input-number v-model:value="draft.interval" :min="30" :max="86400" style="width: 120px"
               /></label>

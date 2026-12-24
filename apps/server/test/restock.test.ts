@@ -1255,7 +1255,7 @@ it('并发不够先提高账号并发，目标归零或关闭开关后降回导�
   expect(set).toHaveBeenCalledTimes(2)
 })
 it('检测失败时调用自动售后，结果写入订单备注', async () => {
-  const complainant = { file: vi.fn(async () => '；已自动提交售后') }
+  const complainant = { file: vi.fn(async () => ({ status: 'done' as const, note: '；已自动提交售后' })) }
   service = new Restock(repo, client, runner, shop, bot, 'me@example.org', undefined, undefined, complainant)
   shop.delivery.mockResolvedValueOnce(['bizonly@example.org----pw----MFA'])
   vi.spyOn(client, 'checkQuality').mockResolvedValue('fail')
@@ -1265,7 +1265,7 @@ it('检测失败时调用自动售后，结果写入订单备注', async () => {
   expect(service.view().orders[0].message).toContain('已自动提交售后')
 })
 it('关闭自动售后开关后不提交', async () => {
-  const complainant = { file: vi.fn(async () => '') }
+  const complainant = { file: vi.fn(async () => ({ status: 'none' as const, note: '' })) }
   service = new Restock(repo, client, runner, shop, bot, 'me@example.org', undefined, undefined, complainant)
   service.save({ ...structuredClone(cfg), autoComplaint: false })
   shop.delivery.mockResolvedValueOnce(['bizonly@example.org----pw----MFA'])
@@ -1273,4 +1273,22 @@ it('关闭自动售后开关后不提交', async () => {
   for (let i = 0; i < 4; i++) await service.tick()
   expect(service.view().orders[0].state).toBe('review')
   expect(complainant.file).not.toHaveBeenCalled()
+})
+it.each([
+  [0, 16.7, 1],
+  [20, 16.7, 0],
+  [0, 0, 0],
+])('质保期监控：阈值 %s，降智率 %s，提交 %s 次', async (complaintThreshold, rate, times) => {
+  const complainant = { file: vi.fn(async () => ({ status: 'done' as const, note: '；已自动提交售后' })) }
+  service = new Restock(repo, client, runner, shop, bot, 'me@example.org', undefined, undefined, complainant)
+  service.save({ ...structuredClone(cfg), complaintThreshold })
+  shop.delivery.mockResolvedValueOnce(['bizonly@example.org----pw----MFA'])
+  vi.spyOn(client, 'checkQuality').mockResolvedValue('pass')
+  vi.spyOn(client, 'getAccountPerformance').mockImplementation(async (ids) => new Map(ids.map((id) => [id, { degradation_percent: rate }])))
+  for (let i = 0; i < 6; i++) await service.tick()
+  expect(complainant.file).toHaveBeenCalledTimes(times)
+  if (times) {
+    expect(complainant.file.mock.calls[0]).toEqual([expect.anything(), [{ id: expect.any(String), label: 'bizonly@example.org' }], false])
+    expect(JSON.stringify(bot.send.mock.calls)).toContain('质保期内降智率 16.7%；已自动提交售后')
+  }
 })

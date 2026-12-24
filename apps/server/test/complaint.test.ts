@@ -20,7 +20,7 @@ function setup(...rounds: QualityRecord[][]) {
 
 it('已有降智记录时直接截图提交，内容固定', async () => {
   const { service, shop, client, capture } = setup([record(true)])
-  expect(await service.file(order, accounts)).toBe('；已自动提交售后')
+  expect(await service.file(order, accounts)).toEqual({ status: 'done', note: '；已自动提交售后' })
   expect(client.runQualityWhenPlanned).not.toHaveBeenCalled()
   expect(capture).toHaveBeenCalledWith(accounts[0], record(true))
   expect(shop.complain).toHaveBeenCalledWith(order, { content: COMPLAINT_CONTENT, ...notice, images: [Buffer.from('png')] })
@@ -28,18 +28,23 @@ it('已有降智记录时直接截图提交，内容固定', async () => {
 })
 it('没有记录时触发检测，新结果降智才提交', async () => {
   const { service, client } = setup([], [record(true)])
-  expect(await service.file(order, accounts)).toBe('；已自动提交售后')
+  expect(await service.file(order, accounts)).toEqual({ status: 'done', note: '；已自动提交售后' })
   expect(client.runQualityWhenPlanned).toHaveBeenCalledTimes(1)
 })
 it.each([[[record(false)]], [[]]])('没有答案不符的记录时不提交 %#', async (rows) => {
   const { service, shop } = setup(rows)
-  expect(await service.file(order, accounts)).toContain('未提交')
+  expect((await service.file(order, accounts)).status).toBe('none')
   expect(shop.complain).not.toHaveBeenCalled()
+})
+it('监控场景不主动触发检测', async () => {
+  const { service, client } = setup([])
+  expect((await service.file(order, accounts, false)).status).toBe('none')
+  expect(client.runQualityWhenPlanned).not.toHaveBeenCalled()
 })
 it('提交失败时转人工，不抛出', async () => {
   const { service, shop } = setup([record(true)])
   shop.complain.mockRejectedValueOnce(Error('查询密码错误'))
-  expect(await service.file(order, accounts)).toContain('请手动提交')
+  expect((await service.file(order, accounts)).status).toBe('failed')
 })
 it('记录行时间按北京时间', () => expect(roundLabel(Date.parse('2026-12-24T09:40:10+08:00'))).toBe('09:40:10'))
 

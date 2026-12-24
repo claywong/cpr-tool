@@ -21,6 +21,11 @@ export interface ComplaintAccount {
   id: string
   label: string
 }
+/** done：店铺侧已有结论，不必再试；none：没有降智记录；failed：出错，可重试。 */
+export interface Filed {
+  status: 'done' | 'none' | 'failed'
+  note: string
+}
 export type Capture = (account: ComplaintAccount, record: QualityRecord) => Promise<Buffer>
 
 export class Complainant {
@@ -33,34 +38,36 @@ export class Complainant {
     private wait = { timeoutMs: 180000, pollMs: 10000 },
   ) {}
 
-  /** 返回追加到订单备注的结果说明。任何失败都不抛出，交给人工处理。 */
-  async file(o: ComplaintOrder, accounts: ComplaintAccount[]): Promise<string> {
+  /**
+   * 提交售后，note 用于追加到订单备注。任何失败都不抛出，交给人工处理。
+   * trigger 为 false 时只用已有记录，不主动触发检测。
+   */
+  async file(o: ComplaintOrder, accounts: ComplaintAccount[], trigger = true): Promise<Filed> {
     try {
       const images: Buffer[] = []
       // 一张售后单最多 3 张截图。
       for (const account of accounts) {
         if (images.length === 3) break
-        const record = await this.degradedRecord(account.id, o.created)
+        const record = await this.degradedRecord(account.id, o.created, trigger)
         this.log.info({ order: o.id, account: account.id, found: !!record }, '查找降智检测记录')
         if (record) images.push(await this.capture(account, record))
       }
-      if (!images.length) return '；没有答案不符的检测记录，未提交售后，请人工核对'
+      if (!images.length) return { status: 'none', note: '；没有答案不符的检测记录，未提交售后，请人工核对' }
       const result = await this.shop.complain(o, { content: COMPLAINT_CONTENT, ...this.notice, images })
       this.log.info({ order: o.id, trade: o.trade, result }, '售后提交结果')
-      if (result === 'exists') return '；订单已有售后单，未重复提交'
-      if (result === 'expired') return '；已超过售后时限，未提交'
-      return '；已自动提交售后'
+      const notes = { submitted: '；已自动提交售后', exists: '；订单已有售后单，未重复提交', expired: '；已超过售后时限，未提交' }
+      return { status: 'done', note: notes[result] }
     } catch (e) {
       this.log.warn({ order: o.id, trade: o.trade, error: errText(e) }, '自动提交售后失败')
-      return '；自动售后提交失败（' + errText(e).slice(0, 60) + '），请手动提交'
+      return { status: 'failed', note: '；自动售后提交失败（' + errText(e).slice(0, 60) + '），请手动提交' }
     }
   }
 
   /** 已有降智记录直接用；没有时触发一次检测，等到出现新结果为止。 */
-  private async degradedRecord(account: string, since: number) {
+  private async degradedRecord(account: string, since: number, trigger: boolean) {
     const before = await this.client.qualityRecords(account, since)
     const found = before.find((r) => r.degraded)
-    if (found) return found
+    if (found || !trigger) return found
     const started = Date.now()
     if (!(await this.client.runQualityWhenPlanned(account, { waitMs: 0, pollMs: this.wait.pollMs }))) return undefined
     while (Date.now() - started < this.wait.timeoutMs) {
