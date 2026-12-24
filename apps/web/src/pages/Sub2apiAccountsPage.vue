@@ -137,6 +137,12 @@ const columns = computed<DataTableColumns<Sub2apiAccount>>(() => [
   { type: 'selection' },
   { title: '邮箱', key: 'email', minWidth: 220, render: (a) => a.email ?? '—' },
   { title: '套餐', key: 'planType', width: 150 },
+  {
+    title: '所在分组', key: 'groups', minWidth: 160,
+    render: (a) => a.groups.length
+      ? h(NSpace, { size: 4 }, () => a.groups.map((g) => h(NTag, { key: g.id, size: 'small', round: true }, { default: () => g.name })))
+      : h('span', { class: 'muted' }, '—'),
+  },
   { title: '代理 ID', key: 'outboundProxyId', width: 90, render: proxyCell },
   {
     title: '状态', key: 'status', minWidth: 200,
@@ -203,7 +209,7 @@ onMounted(() => { void loadProxies(); void load() })
       </n-button>
     </n-space>
     <n-data-table
-      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Sub2apiAccount) => a.id" :scroll-x="1560" :bordered="false"
+      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Sub2apiAccount) => a.id" :scroll-x="1720" :bordered="false"
       v-model:checked-row-keys="checked as never"
       :pagination="{ page, pageSize: meta.pageSize, itemCount: meta.total, prefix: ({ itemCount }) => `共 ${itemCount} 条` }"
       @update:page="page = $event"

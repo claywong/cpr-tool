@@ -56,6 +56,8 @@ export interface Sub2apiAccount {
   planType: string
   /** 账号绑定的代理 ID；未绑定为 null */
   outboundProxyId: string | null
+  /** 账号所在分组；未分组为空数组 */
+  groups: Sub2apiAccountGroup[]
   enabled: boolean
   /** 调度开关；false 即 sub2api 里的「暂停」（与 status 无关） */
   schedulable: boolean
@@ -498,8 +500,7 @@ export class Sub2apiClient {
       const data = (body.data ?? {}) as { items?: Record<string, unknown>[]; pages?: number }
       const items = data.items ?? []
       for (const i of items) {
-        const groups = (Array.isArray(i.groups) ? i.groups : []) as Record<string, unknown>[]
-        out.set(String(i.id), groups.map((g) => ({ id: String(g.id), name: String(g.name ?? ''), platform: String(g.platform ?? '') })))
+        out.set(String(i.id), toAccountGroups(i))
       }
       if (page >= (data.pages ?? 1) || items.length === 0) break
     }
@@ -653,6 +654,11 @@ export class Sub2apiClient {
   }
 }
 
+function toAccountGroups(i: Record<string, unknown>): Sub2apiAccountGroup[] {
+  const groups = (Array.isArray(i.groups) ? i.groups : []) as Record<string, unknown>[]
+  return groups.map((g) => ({ id: String(g.id), name: String(g.name ?? ''), platform: String(g.platform ?? '') }))
+}
+
 function toAccount(i: Record<string, unknown>): Sub2apiAccount {
   const cred = (i.credentials ?? {}) as Record<string, unknown>
   const extra = (i.extra ?? {}) as Record<string, unknown>
@@ -669,6 +675,7 @@ function toAccount(i: Record<string, unknown>): Sub2apiAccount {
     upstreamAccountId: (cred.chatgpt_account_id as string) || (extra.workspace_id as string) || null,
     planType: String(cred.plan_type ?? ''),
     outboundProxyId: i.proxy_id === null || i.proxy_id === undefined ? null : String(i.proxy_id),
+    groups: toAccountGroups(i),
     enabled: status === 'active' && i.schedulable !== false,
     schedulable: i.schedulable !== false,
     priority: typeof i.priority === 'number' ? i.priority : null,

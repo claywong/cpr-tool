@@ -67,6 +67,8 @@ export interface Sub2apiAccount {
   upstreamAccountId: string | null
   planType: string
   outboundProxyId: string | null
+  /** 账号所在分组；未分组为空数组 */
+  groups: { id: string; name: string; platform: string }[]
   enabled: boolean
   schedulable: boolean
   priority: number | null
