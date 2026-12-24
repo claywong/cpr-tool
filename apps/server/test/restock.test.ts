@@ -1264,3 +1264,13 @@ it('检测失败时调用自动售后，结果写入订单备注', async () => {
   expect(complainant.file.mock.calls[0]).toEqual([expect.anything(), [{ id: expect.any(String), label: 'bizonly@example.org' }]])
   expect(service.view().orders[0].message).toContain('已自动提交售后')
 })
+it('关闭自动售后开关后不提交', async () => {
+  const complainant = { file: vi.fn(async () => '') }
+  service = new Restock(repo, client, runner, shop, bot, 'me@example.org', undefined, undefined, complainant)
+  service.save({ ...structuredClone(cfg), autoComplaint: false })
+  shop.delivery.mockResolvedValueOnce(['bizonly@example.org----pw----MFA'])
+  vi.spyOn(client, 'checkQuality').mockResolvedValue('fail')
+  for (let i = 0; i < 4; i++) await service.tick()
+  expect(service.view().orders[0].state).toBe('review')
+  expect(complainant.file).not.toHaveBeenCalled()
+})

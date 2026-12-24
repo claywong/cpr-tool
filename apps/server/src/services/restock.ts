@@ -44,6 +44,8 @@ export interface Settings {
   dryRun: boolean
   interval: number
   budget: number
+  /** 质检失败后自动提交售后，缺省开启。另需在 .env 配置邮箱和查询密码。 */
+  autoComplaint?: boolean
   rules: Rule[]
   shops?: ShopConfig[]
   picks?: Chosen[]
@@ -95,6 +97,7 @@ function validate(s: Settings) {
     !s ||
     typeof s.enabled !== 'boolean' ||
     typeof s.dryRun !== 'boolean' ||
+    (s.autoComplaint !== undefined && typeof s.autoComplaint !== 'boolean') ||
     !money(s.budget) ||
     !numberIn(s.interval, 30, 86400) ||
     !Array.isArray(s.rules) ||
@@ -283,7 +286,7 @@ export class Restock {
 
   private settings(): Settings {
     const s = this.repo.getSetting<Settings>('restock') ?? defaults
-    return { ...s, shops: s.shops ?? defaultShops.map((x) => ({ ...x, enabled: true })), picks: s.picks ?? [] }
+    return { ...s, autoComplaint: s.autoComplaint ?? true, shops: s.shops ?? defaultShops.map((x) => ({ ...x, enabled: true })), picks: s.picks ?? [] }
   }
   /** 启用的店铺，按优先级排列。 */
   private activeShops(): ShopInfo[] {
@@ -315,6 +318,7 @@ export class Restock {
       settings: this.settings(),
       perAccount: this.perAccount(),
       ready: this.bot.ready && !!this.contact,
+      complaintReady: !!this.complainant,
       busy: !!this.running,
       products: this.products,
       lastScan: this.lastScan,
@@ -920,7 +924,7 @@ export class Restock {
     if (failed.length) {
       const views = o.local.map((id) => this.repo.getView(id))
       const accounts = failed.map((id) => ({ id, label: views.find((v) => v?.sub2apiAccountIds === id)?.email ?? id }))
-      const note = (await this.complainant?.file(o, accounts)) ?? ''
+      const note = (this.settings().autoComplaint ? await this.complainant?.file(o, accounts) : '') ?? ''
       this.change(o, 'review', '质量检测失败，请核对降智及售后，账号 ID ' + failed.join(',') + note)
     }
     else if (!pending && o.checks.length < o.quantity)

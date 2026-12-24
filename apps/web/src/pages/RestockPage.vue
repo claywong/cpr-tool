@@ -50,6 +50,7 @@ interface Settings {
   picks: Chosen[]
   enabled: boolean
   dryRun: boolean
+  autoComplaint: boolean
   budget: number
   interval: number
   rules: Rule[]
@@ -86,6 +87,7 @@ interface Status {
   settings: Settings
   perAccount: number | null
   ready: boolean
+  complaintReady: boolean
   busy: boolean
   spent: number
   orders: Order[]
@@ -403,6 +405,9 @@ onBeforeUnmount(() => window.clearInterval(timer))
             <n-space align="center" :size="22">
               <label><n-switch v-model:value="draft.enabled" /> 启用补货</label>
               <label><n-switch v-model:value="draft.dryRun" /> 仅模拟</label>
+              <label :title="info.complaintReady ? '质检失败且复测糖果题仍答错时，带截图提交售后' : '需在 .env 配置 RESTOCK_COMPLAINT_EMAIL 和 RESTOCK_COMPLAINT_PASSWORD'"
+                ><n-switch v-model:value="draft.autoComplaint" :disabled="!info.complaintReady" /> 自动售后</label
+              >
               <label
                 >检查间隔（秒）<n-input-number v-model:value="draft.interval" :min="30" :max="86400" style="width: 120px"
               /></label>
