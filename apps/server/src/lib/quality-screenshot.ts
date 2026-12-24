@@ -16,7 +16,7 @@ export function qualityScreenshot(baseUrl: string, adminKey: string): Capture {
   return async (account, record) => {
     const browser = await chromium.launch()
     try {
-      const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, locale: 'zh-CN', timezoneId: 'Asia/Shanghai' })
+      const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2, locale: 'zh-CN', timezoneId: 'Asia/Shanghai' })
       await context.addInitScript((u) => {
         localStorage.setItem('auth_token', 'readonly')
         localStorage.setItem('auth_user', JSON.stringify(u))
