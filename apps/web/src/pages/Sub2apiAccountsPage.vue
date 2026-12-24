@@ -145,7 +145,7 @@ const columns = computed<DataTableColumns<Sub2apiAccount>>(() => [
   },
   { title: '代理 ID', key: 'outboundProxyId', width: 90, render: proxyCell },
   {
-    title: '状态', key: 'status', minWidth: 200,
+    title: '状态', key: 'status', width: 130,
     render: (a) => h('div', null, [
       h(NTag, { size: 'small', round: true, type: a.status === 'active' ? 'success' : a.status === 'error' ? 'error' : 'default' }, { default: () => a.status }),
       // sub2api 的「暂停」是调度开关关闭，与 status 无关
@@ -209,7 +209,7 @@ onMounted(() => { void loadProxies(); void load() })
       </n-button>
     </n-space>
     <n-data-table
-      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Sub2apiAccount) => a.id" :scroll-x="1720" :bordered="false"
+      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Sub2apiAccount) => a.id" :scroll-x="1650" :bordered="false"
       v-model:checked-row-keys="checked as never"
       :pagination="{ page, pageSize: meta.pageSize, itemCount: meta.total, prefix: ({ itemCount }) => `共 ${itemCount} 条` }"
       @update:page="page = $event"
