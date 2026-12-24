@@ -17,8 +17,14 @@ export const CANDY_PROMPT = `在一个黑色的袋子里放有三种口味的糖
 
 只输出最终整数，不要解释。`
 
+export interface CandyResult {
+  verdict: QualityVerdict
+  /** 模型的原始回答。 */
+  answer: string
+}
+
 /** 解析题目测试的 SSE 响应。流未成功结束或回答里没有数字时无法判断。 */
-export function judgeCandy(sse: string): QualityVerdict {
+export function parseCandy(sse: string): CandyResult {
   let answer = ''
   let success = false
   for (const line of sse.split('\n')) {
@@ -28,10 +34,12 @@ export function judgeCandy(sse: string): QualityVerdict {
       if (event.type === 'content') answer += event.text ?? ''
       if (event.type === 'test_complete') success = event.success === true
     } catch {
-      return 'unknown'
+      return { verdict: 'unknown', answer }
     }
   }
   const numbers = answer.match(/\d+/g)
-  if (!success || !numbers) return 'unknown'
-  return numbers.every((n) => n === '21') ? 'pass' : 'fail'
+  if (!success || !numbers) return { verdict: 'unknown', answer }
+  return { verdict: numbers.every((n) => n === '21') ? 'pass' : 'fail', answer }
 }
+
+export const judgeCandy = (sse: string): QualityVerdict => parseCandy(sse).verdict

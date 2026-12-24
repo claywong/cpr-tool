@@ -183,6 +183,32 @@ export interface SessionStore {
   save(state: SessionState): void
 }
 
+export interface Complaint {
+  content: string
+  email: string
+  /** 投诉查询密码，6 位数字。 */
+  password: string
+  /** PNG 截图，最多 3 张。 */
+  images: Buffer[]
+}
+export type ComplaintResult = 'submitted' | 'exists' | 'expired'
+
+/** 手工拼 multipart：经代理时用的 undici fetch 不识别全局 FormData。 */
+function multipart(image: Buffer) {
+  const boundary = 'cpr' + randomBytes(12).toString('hex')
+  const head = '--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="test.png"\r\nContent-Type: image/png\r\n\r\n'
+  return {
+    type: 'multipart/form-data; boundary=' + boundary,
+    body: Buffer.concat([Buffer.from(head), image, Buffer.from('\r\n--' + boundary + '--\r\n')]),
+  }
+}
+
+/** 售后接口的失败原因要能看懂，保留店铺提示，但去掉链接、邮箱和长数字。 */
+function complaintError(data: Row | null) {
+  const text = String(data?.msg ?? '').replace(/https?:\/\/\S+|\S+@\S+|\d{5,}/g, '*').slice(0, 60)
+  return new CheckoutError(text || '店铺响应格式异常')
+}
+
 export class Shop {
   private visitorId = randomBytes(8).toString('hex')
   private readonly cookies = new Map<string, string>()
@@ -246,7 +272,7 @@ export class Shop {
     }
   }
 
-  private async send(href: string, body: Row | undefined, ref: string) {
+  private async send(href: string, body: Row | undefined, ref: string, file?: ReturnType<typeof multipart>) {
     const url = new URL(href, origin)
     if (url.origin !== origin || !url.pathname.startsWith('/shopApi/')) throw Error('店铺地址异常')
     const at = Math.max(this.next, Date.now())
@@ -257,17 +283,17 @@ export class Shop {
     this.sent = this.sent.filter((x) => sentAt - x.at < 3600000)
     this.sent.push({ at: sentAt, captcha: url.pathname.endsWith('/captchaStart') })
     const r = await this.http(url.href, {
-      method: body ? 'POST' : 'GET',
+      method: body || file ? 'POST' : 'GET',
       redirect: 'error',
       signal: AbortSignal.timeout(15000),
       headers: {
         Visitorid: this.visitorId,
         Origin: origin,
         Referer: ref,
-        'Content-Type': 'application/json',
+        'Content-Type': file?.type ?? 'application/json',
         ...(cookie ? { Cookie: cookie } : {}),
       },
-      body: body ? JSON.stringify(body) : undefined,
+      body: file ? new Uint8Array(file.body) : body ? JSON.stringify(body) : undefined,
     })
     for (const line of r.headers?.getSetCookie?.() ?? []) {
       const [pair] = line.split(';')
@@ -471,17 +497,11 @@ export class Shop {
     }
   }
 
-  async delivery(o: {
-    trade: string
-    password: string
-    key: string
-    amount: number
-    quantity: number
-  }): Promise<string[] | 'closed' | 'paid' | null> {
+  private async orderInfo(o: { trade: string; password: string }): Promise<Row> {
     await this.session()
     const info = () =>
       this.request('/shopApi/Order/info', { trade_no: o.trade, query_password: o.password, dump: 1 }, orderPage)
-    const d = await info().catch(async (e) => {
+    return info().catch(async (e) => {
       if (!this.contact || !String(e?.message).startsWith('需要会话验证')) throw e
       this.log.warn({ trade: o.trade }, '店铺提示会话失效，重新验证后重试')
       this.verifiedAt = 0
@@ -489,6 +509,46 @@ export class Shop {
       await this.session()
       return info()
     })
+  }
+
+  /** 提交订单售后。已有售后单或超过时限时不提交。 */
+  async complain(o: { trade: string; password: string }, c: Complaint): Promise<ComplaintResult> {
+    const d = await this.orderInfo(o)
+    if (d.complaint && Number(d.complaint.status) !== -1) return 'exists'
+    if (!d.can_complaint) return 'expired'
+    const ref = origin + '/order/complaint/apply/' + o.trade
+    const post = async (path: string, body?: Row, file?: ReturnType<typeof multipart>) => {
+      const data = (await (await this.send(path, body, ref, file)).json().catch(() => null)) as Row | null
+      if (Number(data?.code) !== 1) throw complaintError(data)
+      return data!
+    }
+    const images: string[] = []
+    for (const image of c.images.slice(0, 3)) {
+      const url = String((await post('/shopApi/upload/file', undefined, multipart(image))).data?.url ?? '')
+      if (!url) throw new CheckoutError('截图上传失败')
+      images.push(url)
+    }
+    await post('/shopApi/Order/complaintOrder', {
+      trade_no: o.trade,
+      reason: '描述不符',
+      content: c.content.slice(0, 200),
+      contact: c.email,
+      images,
+      collect_image: '',
+      query_pwd: c.password,
+      email_code: '',
+    })
+    return 'submitted'
+  }
+
+  async delivery(o: {
+    trade: string
+    password: string
+    key: string
+    amount: number
+    quantity: number
+  }): Promise<string[] | 'closed' | 'paid' | null> {
+    const d = await this.orderInfo(o)
     if (String(d.trade_no) !== o.trade) throw Error('订单号不匹配')
     if ([2, 3].includes(Number(d.status))) return 'closed'
     if (Number(d.status) !== 1) return null

@@ -1254,3 +1254,13 @@ it('并发不够先提高账号并发，目标归零或关闭开关后降回导�
   expect(set).toHaveBeenLastCalledWith('1', 25)
   expect(set).toHaveBeenCalledTimes(2)
 })
+it('检测失败时调用自动售后，结果写入订单备注', async () => {
+  const complainant = { file: vi.fn(async () => '；已自动提交售后') }
+  service = new Restock(repo, client, runner, shop, bot, 'me@example.org', undefined, undefined, complainant)
+  shop.delivery.mockResolvedValueOnce(['bizonly@example.org----pw----MFA'])
+  vi.spyOn(client, 'checkQuality').mockResolvedValue('fail')
+  for (let i = 0; i < 4; i++) await service.tick()
+  expect(complainant.file).toHaveBeenCalledTimes(1)
+  expect(complainant.file.mock.calls[0]).toEqual([expect.anything(), [{ id: expect.any(String), label: 'bizonly@example.org' }]])
+  expect(service.view().orders[0].message).toContain('已自动提交售后')
+})

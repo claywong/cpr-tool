@@ -31,7 +31,7 @@ export interface AppConfig {
     openId?: string
     email?: string
     contact?: string
-    queryPassword?: string
+    queryPassword?: string; complaintEmail?: string; complaintPassword?: string
     /** 店铺请求使用的 HTTP 代理。店铺 CDN 会拦截部分机房出口，需要时用它换出口。 */
     shopProxy?: string
   }
@@ -84,6 +84,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     restock: {
       queryPassword: env.RESTOCK_QUERY_PASSWORD,
       shopProxy: shopProxy || undefined,
+      complaintEmail: env.RESTOCK_COMPLAINT_EMAIL?.trim(),
+      complaintPassword: env.RESTOCK_COMPLAINT_PASSWORD?.trim(),
       appId: env.RESTOCK_FEISHU_APP_ID?.trim(), secret: env.RESTOCK_FEISHU_APP_SECRET?.trim(),
       email: env.RESTOCK_FEISHU_EMAIL?.trim(), openId: env.RESTOCK_FEISHU_OPEN_ID?.trim(), contact: env.RESTOCK_CONTACT?.trim(),
     },

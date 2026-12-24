@@ -1,3 +1,4 @@
+import type { Complainant } from './complaint'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { CheckoutError, defaultShops, parseShopUrl, type Product, type Shop, type ShopInfo } from '../clients/ldxp-shop'
@@ -270,6 +271,7 @@ export class Restock {
     private contact: string,
     private log: Log = noopLog,
     private guard?: Pick<GuardService, 'recoverable'>,
+    private complainant?: Pick<Complainant, 'file'>,
   ) {}
   private lastNote = new Map<string, string>()
   private lastDelivery = new Map<string, string>()
@@ -915,7 +917,12 @@ export class Restock {
     )
     this.repo.savePurchase(o, true)
     const pending = o.checks.some((c) => !c.passed)
-    if (failed.length) this.change(o, 'review', '质量检测失败，请核对降智及售后，账号 ID ' + failed.join(','))
+    if (failed.length) {
+      const views = o.local.map((id) => this.repo.getView(id))
+      const accounts = failed.map((id) => ({ id, label: views.find((v) => v?.sub2apiAccountIds === id)?.email ?? id }))
+      const note = (await this.complainant?.file(o, accounts)) ?? ''
+      this.change(o, 'review', '质量检测失败，请核对降智及售后，账号 ID ' + failed.join(',') + note)
+    }
     else if (!pending && o.checks.length < o.quantity)
       this.change(o, 'review', '仅 ' + o.checks.length + '/' + o.quantity + ' 个通过检测，请核对导入')
     else if (!pending) this.change(o, 'done', '导入及质量检测通过')

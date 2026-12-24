@@ -1,4 +1,4 @@
-import { CANDY_MODEL, CANDY_PROMPT, judgeCandy, type QualityVerdict } from './quality-check'
+import { CANDY_MODEL, CANDY_PROMPT, parseCandy, type CandyResult, type QualityVerdict } from './quality-check'
 import { scrub } from '../lib/mask'
 
 /**
@@ -552,6 +552,11 @@ export class Sub2apiClient {
     const verdict = (probe.data as { verdict?: string } | undefined)?.verdict
     if (verdict === 'degraded') return 'fail'
     if (verdict !== 'healthy') return 'unknown'
+    return (await this.candyTest(account)).verdict
+  }
+
+  /** 只跑糖果题，返回判定和原始回答。 */
+  async candyTest(account: string): Promise<CandyResult> {
     const res = await this.fetchImpl(`${this.baseUrl}${API}/accounts/${account}/pelican-test`, {
       method: 'POST',
       headers: { 'x-api-key': this.adminKey, 'content-type': 'application/json' },
@@ -559,7 +564,7 @@ export class Sub2apiClient {
       signal: AbortSignal.timeout(CANDY_TIMEOUT_MS),
     })
     if (!res.ok) throw new Error(`题目测试失败：HTTP ${res.status}`)
-    return judgeCandy(await res.text())
+    return parseCandy(await res.text())
   }
   /**
    * 等账号的质量计划出现后，立即触发一次检测，返回触发的计划数。

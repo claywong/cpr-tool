@@ -1,3 +1,5 @@
+import { renderEvidence } from './lib/evidence-image'
+import { Complainant } from './services/complaint'
 import { Restock } from './services/restock'
 import { Feishu } from './clients/feishu'
 import { Shop, type SessionState } from './clients/ldxp-shop'
@@ -110,7 +112,12 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
   )
   // 旧订单导入的账号补上订单号，只补还没有订单号的账号。
   for (const o of repo.purchases<{ trade?: string; local?: number[] }>(true)) if (o.trade && o.local?.length) repo.backfillOrderNo(o.local, o.trade)
-  const restock = new Restock(repo, client, runner, shop, feishu, config.restock?.contact ?? '', logs.wrap(app.log.child({ module: 'restock' }), 'restock'), guard)
+  const { complaintEmail, complaintPassword } = config.restock ?? {}
+  const complainant =
+    complaintEmail && complaintPassword
+      ? new Complainant(client, shop, { email: complaintEmail, password: complaintPassword }, renderEvidence, logs.wrap(app.log.child({ module: 'complaint' }), 'complaint'))
+      : undefined
+  const restock = new Restock(repo, client, runner, shop, feishu, config.restock?.contact ?? '', logs.wrap(app.log.child({ module: 'restock' }), 'restock'), guard, complainant)
   registerRestockApi(app, restock, logs)
   registerGuardApi(app, guard, repo)
   registerBoardApi(app, new OpsBoardService(client))
