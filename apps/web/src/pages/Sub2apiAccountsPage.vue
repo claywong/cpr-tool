@@ -135,15 +135,19 @@ async function removeAccounts() {
 
 const columns = computed<DataTableColumns<Sub2apiAccount>>(() => [
   { type: 'selection' },
-  { title: '邮箱', key: 'email', minWidth: 220, render: (a) => a.email ?? '—' },
-  { title: '套餐', key: 'planType', width: 150 },
+  { title: '邮箱', key: 'email', minWidth: 240, render: (a) => a.email ?? '—' },
   {
-    title: '所在分组', key: 'groups', minWidth: 160,
+    title: '套餐', key: 'planType', width: 150,
+    // 去掉固定前缀，避免换行；悬停看完整套餐名
+    render: (a) => h('span', { title: a.planType }, a.planType.replace(/^self_serve_/, '')),
+  },
+  {
+    title: '所在分组', key: 'groups', width: 150,
     render: (a) => a.groups.length
       ? h(NSpace, { size: 4 }, () => a.groups.map((g) => h(NTag, { key: g.id, size: 'small', round: true }, { default: () => g.name })))
       : h('span', { class: 'muted' }, '—'),
   },
-  { title: '代理 ID', key: 'outboundProxyId', width: 90, render: proxyCell },
+  { title: '代理 ID', key: 'outboundProxyId', width: 80, render: proxyCell },
   {
     title: '状态', key: 'status', width: 130,
     render: (a) => h('div', null, [
@@ -151,7 +155,7 @@ const columns = computed<DataTableColumns<Sub2apiAccount>>(() => [
       // sub2api 的「暂停」是调度开关关闭，与 status 无关
       !a.schedulable ? h(NTag, { size: 'small', round: true, type: 'warning', style: 'margin-left: 6px', title: 'sub2api 中该账号的调度开关已关闭' }, { default: () => '已暂停' }) : null,
       a.errorReason ? h('div', { class: 'err-text', title: a.errorReason }, [h('strong', reasonLabel(a.errorReason))]) : null,
-      a.errorMessage ? h('div', { class: 'err-text' }, a.errorMessage) : null,
+      a.errorMessage ? h('div', { class: 'err-text err-clamp', title: a.errorMessage }, a.errorMessage) : null,
     ]),
   },
   {
@@ -160,15 +164,15 @@ const columns = computed<DataTableColumns<Sub2apiAccount>>(() => [
     render: (a) => a.priority ?? '—' },
   { title: '降智', key: 'degradation', width: 100, render: degradationCell },
   {
-    title: '并发', key: 'concurrency', width: 90,
+    title: '并发', key: 'concurrency', width: 80,
     render: (a) => h('span', { title: '当前使用 / 并发上限' }, `${a.currentConcurrency ?? '—'} / ${a.concurrency ?? '—'}`),
   },
   { title: '5h', key: 'usage5h', width: 80, render: (a) => usageCell(a, 'fiveHour') },
   { title: '周限', key: 'usage7d', width: 80, render: (a) => usageCell(a, 'sevenDay') },
-  { title: '可调度', key: 'enabled', width: 70, render: (a) => (a.enabled ? '是' : '否') },
+  { title: '可调度', key: 'enabled', width: 80, render: (a) => (a.enabled ? '是' : '否') },
   { title: '添加时间', key: 'addedAt', width: 170, sorter: true, sortOrder: sortOrderOf('created_at'), render: (a) => h('span', { class: 'muted' }, formatCst(a.addedAt)) },
   {
-    title: '操作', key: 'actions', width: 170, fixed: 'right',
+    title: '操作', key: 'actions', width: 160, fixed: 'right',
     render: (a) => h(NSpace, { size: 6, wrap: false }, () => [
       a.localAccountId !== null
         ? h(NButton, { size: 'small', disabled: locked.value, title: locked.value ? '任务运行中' : `本地账号状态：${a.localStatus}`, onClick: () => reimport(a) }, { default: () => '重新导入' })
@@ -209,7 +213,7 @@ onMounted(() => { void loadProxies(); void load() })
       </n-button>
     </n-space>
     <n-data-table
-      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Sub2apiAccount) => a.id" :scroll-x="1650" :bordered="false"
+      remote :columns="columns" :data="items" :loading="loading" :row-key="(a: Sub2apiAccount) => a.id" :scroll-x="1630" :bordered="false"
       v-model:checked-row-keys="checked as never"
       :pagination="{ page, pageSize: meta.pageSize, itemCount: meta.total, prefix: ({ itemCount }) => `共 ${itemCount} 条` }"
       @update:page="page = $event"

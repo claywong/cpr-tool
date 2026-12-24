@@ -10,6 +10,7 @@ body { font-family: system-ui, -apple-system, 'PingFang SC', sans-serif; }
 .muted { opacity: .65; font-size: 12px; }
 .mono { font-family: ui-monospace, monospace; font-size: 12px; }
 .err-text { color: var(--cpr-error, #d03050); font-size: 12px; }
+.err-clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .page label { display: inline-flex; align-items: center; gap: 8px; }
 /* 手机窄屏：操作列不再固定在右侧，避免挤占邮箱等关键列 */
 @media (max-width: 767px) {
