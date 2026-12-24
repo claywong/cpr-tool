@@ -284,6 +284,7 @@ export class JobRunner extends EventEmitter {
       const wanted = new Set(incoming.map(wsOf))
       const ids = after.filter((a) => a.upstreamAccountId && wanted.has(a.upstreamAccountId)).map((a) => a.id)
       await this.syncModels(jobId, s, ids)
+      if (cfg.enableWsAndAudio) await this.enableWsAndAudio(jobId, s, ids)
       if (cfg.registerCredentialOps) await this.enrollCredentialOps(jobId, s, ids)
       // 必须在登记凭证运营之后：sub2api 在「按请求分散」模式下不允许首次 2FA 登记。
       await this.applyRequestProxies(jobId, s, after.filter((a) => !beforeIds.has(a.id)))
@@ -402,6 +403,16 @@ export class JobRunner extends EventEmitter {
       } catch (e) {
         this.log(jobId, `${s.email}：账号 ${id} 同步上游模型失败，沿用现有模型：${scrub(e instanceof Error ? e.message : String(e))}`)
       }
+    }
+  }
+
+  /** 失败只记日志，不影响导入结果。 */
+  private async enableWsAndAudio(jobId: number, s: AccountSecrets, accountIds: string[]): Promise<void> {
+    try {
+      await this.sub2api.enableWsAndAudio(accountIds)
+      this.log(jobId, `${s.email}：已开启 WS ctx_pool 和视频原声`)
+    } catch (e) {
+      this.log(jobId, `${s.email}：开启 WS 和视频原声失败：${scrub(e instanceof Error ? e.message : String(e))}`)
     }
   }
 

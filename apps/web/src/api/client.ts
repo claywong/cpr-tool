@@ -95,6 +95,7 @@ export interface ImportSettings {
   proxyIds: string[]
   cleanupFree: boolean
   registerCredentialOps: boolean
+  enableWsAndAudio: boolean
   reuseProxy: boolean
 }
 export interface Sub2apiGroup { id: string; name: string; enabled: boolean; platform: string }

@@ -406,6 +406,24 @@ export class Sub2apiClient {
     })
   }
 
+  /** 开启账号的 WS mode ctx_pool 和读取视频原声。批量接口部分失败也返回 HTTP 200，所以要读 failed。 */
+  async enableWsAndAudio(accountIds: string[]): Promise<void> {
+    if (accountIds.length === 0) return
+    const body = await this.mustCall('/accounts/bulk-update', '开启 WS 与视频原声', {
+      method: 'POST',
+      body: JSON.stringify({
+        account_ids: accountIds.map(Number),
+        extra: {
+          openai_oauth_responses_websockets_v2_mode: 'ctx_pool',
+          openai_oauth_responses_websockets_v2_enabled: true,
+          codex_video_read_audio: true,
+        },
+      }),
+    })
+    const failed = (body.data as { failed?: number } | undefined)?.failed ?? 0
+    if (failed > 0) throw new Error(`开启 WS 与视频原声失败 ${failed} 个账号`)
+  }
+
   /**
    * 把账号设为「按请求分散」出口：同一账号的不同逻辑请求走所选代理中在途请求较少的一个。
    * 只对 OpenAI OAuth 账号有效；代理必须启用且未过期。批量接口部分失败也返回 HTTP 200，所以要读 failed。

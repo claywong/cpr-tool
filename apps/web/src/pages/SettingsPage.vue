@@ -180,6 +180,13 @@ onMounted(load)
       </p>
     </n-card>
 
+    <n-card title="连接与视频">
+      <n-checkbox v-model:checked="settings.enableWsAndAudio">导入后开启 WS mode ctx_pool 和读取视频原声</n-checkbox>
+      <p class="muted" style="margin-bottom: 0">
+        开启原声后，视频音轨不可用时请求会报错。只影响之后导入的账号，已有账号不变。
+      </p>
+    </n-card>
+
     <n-card title="凭证运营">
       <n-checkbox v-model:checked="settings.registerCredentialOps">导入后把密码与 2FA 密钥登记到 sub2api 的凭证运营</n-checkbox>
       <p class="muted" style="margin-bottom: 0">

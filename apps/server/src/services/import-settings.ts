@@ -30,6 +30,8 @@ export interface ImportSettings {
   reuseProxy: boolean
   /** 导入后把账号的密码与 2FA 密钥登记到 sub2api 的凭证运营（用于巡检与自动重登） */
   registerCredentialOps: boolean
+  /** 导入后开启账号的 WS mode ctx_pool 和读取视频原声 */
+  enableWsAndAudio: boolean
 }
 
 export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
@@ -43,6 +45,7 @@ export const DEFAULT_IMPORT_SETTINGS: ImportSettings = {
   cleanupFree: false,
   reuseProxy: true,
   registerCredentialOps: true,
+  enableWsAndAudio: true,
 }
 
 const SETTINGS_KEY = 'import'
@@ -69,6 +72,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
   if (!isStringArray(merged.proxyIds)) throw new SettingsError('proxyIds 必须是字符串数组')
   if (typeof merged.reuseProxy !== 'boolean') throw new SettingsError('reuseProxy 必须是布尔值')
   if (typeof merged.registerCredentialOps !== 'boolean') throw new SettingsError('registerCredentialOps 必须是布尔值')
+  if (typeof merged.enableWsAndAudio !== 'boolean') throw new SettingsError('enableWsAndAudio 必须是布尔值')
   if (typeof merged.cleanupFree !== 'boolean') throw new SettingsError('cleanupFree 必须是布尔值')
   if (!isPosIntOrNull(merged.concurrencyLimit)) throw new SettingsError('concurrencyLimit 必须是正整数或 null（沿用转换站的值）')
   if (!isPosIntOrNull(merged.priority)) throw new SettingsError('priority 必须是正整数或 null（沿用转换站的值）')
@@ -95,6 +99,7 @@ export function normalizeSettings(input: unknown): ImportSettings {
     cleanupFree: merged.cleanupFree,
     reuseProxy: merged.reuseProxy,
     registerCredentialOps: merged.registerCredentialOps,
+    enableWsAndAudio: merged.enableWsAndAudio,
   }
 }
 

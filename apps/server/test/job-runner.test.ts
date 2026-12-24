@@ -377,7 +377,7 @@ describe('JobRunner', () => {
       add('alice@example.com')
       add('bob@example.com')
       await run()
-      const bulk = fake.bulkUpdates.filter((b) => b.extra)
+      const bulk = fake.bulkUpdates.filter((b) => b.extra?.openai_proxy_mode)
       expect(bulk).toHaveLength(2)
       for (const name of ['alice@example.com', 'bob@example.com']) {
         const acc = fake.accounts.find((a) => a.name === name)
@@ -397,7 +397,7 @@ describe('JobRunner', () => {
       await settings.save({ proxyMode: 'request', proxyIds: ['1', '2'] })
       add('alice@example.com')
       await run()
-      const call = fake.bulkUpdates.find((b) => b.extra)
+      const call = fake.bulkUpdates.find((b) => b.extra?.openai_proxy_mode)
       expect([...((call?.extra?.openai_proxy_ids as number[]) ?? [])].sort()).toEqual([1, 2])
     })
 
@@ -529,6 +529,30 @@ describe('JobRunner', () => {
       expect(statusOf('alice@example.com')).toMatchObject({ status: 'imported' })
       expect(logs.join('\n')).toContain('登记凭证运营失败')
       expect(logs.join('\n')).not.toContain('pw-alice@example.com')
+    })
+  })
+
+  describe('WS 与视频原声', () => {
+    const wsCalls = () => fake.bulkUpdates.filter((b) => b.extra?.codex_video_read_audio !== undefined)
+
+    it('默认开启：导入后写入 ctx_pool 和读取原声', async () => {
+      add('alice@example.com')
+      await run()
+      expect(wsCalls()).toEqual([{
+        account_ids: [fake.accounts[0].id],
+        extra: {
+          openai_oauth_responses_websockets_v2_mode: 'ctx_pool',
+          openai_oauth_responses_websockets_v2_enabled: true,
+          codex_video_read_audio: true,
+        },
+      }])
+    })
+
+    it('关闭后不写入', async () => {
+      await settings.save({ enableWsAndAudio: false })
+      add('alice@example.com')
+      await run()
+      expect(wsCalls()).toEqual([])
     })
   })
 
