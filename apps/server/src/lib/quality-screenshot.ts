@@ -37,7 +37,7 @@ export function qualityScreenshot(baseUrl: string, adminKey: string): Capture {
         return route.fulfill({ json: { code: 0, data: {} } })
       })
       const page = await context.newPage()
-      page.setDefaultTimeout(20000)
+      page.setDefaultTimeout(60000)
       await page.goto(baseUrl + '/admin/account-quality', { waitUntil: 'networkidle', timeout: 60000 })
       await page.getByPlaceholder('搜索账号、模型或规则编号').fill(account.label)
       await page.getByText(account.label).first().click()
