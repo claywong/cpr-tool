@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PlaywrightAuthSiteClient, type AuthSiteClient } from '../src/clients/auth-site-client'
 import { Sub2apiClient } from '../src/clients/sub2api-client'
 import { FieldCrypto } from '../src/db/crypto'
@@ -216,6 +216,16 @@ describe('JobRunner', () => {
       await run({ purchaseGroup: '2' })
       expect(authCalls).toHaveLength(2)
       expect(statusOf('multi-carol@example.com')).toMatchObject({ status: 'imported', attempts: 2 })
+    })
+
+    it('采购账号导入到订单分组加导入设置里的分组，重复的只传一次', async () => {
+      await settings.save({ groupIds: ['2', '7'] })
+      add('multi-grace@example.com')
+      runner = retrying(stubAuthSite(authCalls))
+      const spy = vi.spyOn(Sub2apiClient.prototype, 'importAccounts')
+      await run({ purchaseGroup: '2' })
+      expect(spy.mock.calls.at(-1)?.[1]?.groupIds).toEqual(['2', '7'])
+      spy.mockRestore()
     })
 
     it('采购账号的 Business 空间套餐为 self_serve_business_prolite 时，按 Team 类空间导入，不重试', async () => {

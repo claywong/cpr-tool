@@ -371,7 +371,10 @@ export class JobRunner extends EventEmitter {
       ...(target.extras.priority ? { priority: target.extras.priority } : {}),
       ...(target.extras.rateMultiplier != null ? { rate_multiplier: target.extras.rateMultiplier } : {}),
     }))
-    const extras = purchaseGroup ? { ...target.extras, groupIds: [purchaseGroup] } : target.extras
+    // 补货导入：订单分组加上导入设置里的分组，账号因降智移出订单分组后仍留在其余分组
+    const extras = purchaseGroup
+      ? { ...target.extras, groupIds: [...new Set([purchaseGroup, ...(target.extras.groupIds ?? [])])] }
+      : target.extras
     const outcome = await this.sub2api.importAccounts(accounts, extras)
     const beforeIds = new Set(before.map((a) => a.id))
     if (outcome.kind === 'rejected') return { status: 'import_failed', message: outcome.message }
