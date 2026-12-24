@@ -53,9 +53,12 @@ export interface Checkout {
 const duration = '(半个?小时|一小时|两小时|\\d+(?:\\.\\d+)?(?:小时|h|分钟|min|分))'
 const quality = '(?:不?降智|智商)'
 const guarantee = '(?:质保|包|保)'
+const since = '(?:购买后?|下单后?|下单开始|付款后?)?'
+// 部分店铺把「降智」写成「降至」，只在紧跟质保时长时认；后面接数字的是额度描述。
+const typo = '降至(?![\\d一二两三四五六七八九零])'
 const period = new RegExp(
   [
-    guarantee + '(?:购买后?|下单后?|付款后?)?' + duration + '内?' + quality,
+    guarantee + since + duration + '内?(?:' + quality + '|' + typo + ')',
     guarantee + quality + duration,
     quality + '质保' + duration,
     duration + '质保' + quality,

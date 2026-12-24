@@ -27,6 +27,10 @@ it.each([
   ['Team 15x 质保1小时降智', 0],
   ['Team 10x 质保首登 30分钟后踢', 0],
   ['Plus 5x 质保1小时降智', 0],
+  ['5x team 质保下单开始半小时降至 默认口水车', 30],
+  ['Team 5x 质保下单开始1小时降智', 60],
+  ['Team 5x 质保1小时降至200刀', 0],
+  ['Team 5x 额度降至半小时', 0],
 ] as const)('标题 %s', (title, n) => expect(warrantyMinutes(title)).toBe(n))
 
 const row = {
