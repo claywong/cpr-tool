@@ -272,6 +272,34 @@ function complaintError(data: Row | null) {
   return new CheckoutError(text || '店铺响应格式异常')
 }
 
+/** 403 正文摘要：去掉脚本、标签、链接、邮箱、IP、长数字和长令牌，只留能区分拦截原因的文字。 */
+export function blockedSummary(body: string) {
+  return body
+    .slice(0, 200000)
+    .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->|<[^>]*>/g, ' ')
+    .replace(/https?:\/\/\S+|[^\s"']+@[^\s"']+|\d{1,3}(?:\.\d{1,3}){3}|\d{5,}|[\w+/=-]{24,}/g, '*')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300)
+}
+
+/** 只描述打码凭证的格式（长度、编码、字段名），不输出凭证内容。 */
+export function captchaShape(param: string | undefined) {
+  if (!param) return null
+  const parse = (text: string) => {
+    try {
+      const v = JSON.parse(text)
+      return v && typeof v === 'object' ? Object.keys(v).slice(0, 20) : null
+    } catch {
+      return null
+    }
+  }
+  const plain = parse(param)
+  const keys = plain ?? parse(Buffer.from(param, 'base64').toString('utf8'))
+  return { length: param.length, format: plain ? 'json' : keys ? 'base64-json' : 'unknown', keys }
+}
+
 export class Shop {
   private visitorId = randomBytes(8).toString('hex')
   private readonly cookies = new Map<string, string>()
@@ -316,13 +344,14 @@ export class Shop {
     }
   }
 
-  /** 403 时记录请求量、验证码次数和限流响应头，用于确认店铺的限流规则。不记录响应正文。 */
-  private traffic(path: string, r: Response) {
+  /** 403 时记录请求量、验证码次数和限流响应头和脱敏后的正文摘要，用于确认店铺的拦截原因。 */
+  private async traffic(path: string, r: Response, captchaParam?: string) {
+    const body = await r.text().catch(() => '')
     const now = Date.now()
     const within = (ms: number) => this.sent.filter((x) => now - x.at < ms)
     const headers: Record<string, string> = {}
     r.headers?.forEach?.((v, k) => {
-      if (/^(retry-after|ratelimit|x-ratelimit|server|via|cf-ray|x-waf)/i.test(k)) headers[k] = v.slice(0, 100)
+      if (/^(retry-after|ratelimit|x-ratelimit|server|via|cf-ray|x-waf|x-tengine|x-ca-|x-esa|content-type)/i.test(k)) headers[k] = v.slice(0, 100)
     })
     return {
       path,
@@ -333,6 +362,10 @@ export class Shop {
       captchaStarts1h: this.sent.filter((x) => x.captcha).length,
       sessionAgeSeconds: this.verifiedAt ? Math.round((now - this.verifiedAt) / 1000) : null,
       headers,
+      headerNames: [...(r.headers?.keys?.() ?? [])],
+      bodyLength: body.length,
+      body: blockedSummary(body),
+      captchaParam: captchaShape(captchaParam),
     }
   }
 
@@ -345,7 +378,7 @@ export class Shop {
     const cookie = [...this.cookies].map(([k, v]) => k + '=' + v).join('; ')
     const sentAt = Date.now()
     this.sent = this.sent.filter((x) => sentAt - x.at < 3600000)
-    this.sent.push({ at: sentAt, captcha: url.pathname.endsWith('/captchaStart') })
+    this.sent.push({ at: sentAt, captcha: /\/captchastart$/i.test(url.pathname) })
     const r = await this.http(url.href, {
       method: body || file ? 'POST' : 'GET',
       redirect: 'error',
@@ -366,7 +399,7 @@ export class Shop {
       if (i > 0) this.cookies.set(pair.slice(0, i).trim(), pair.slice(i + 1))
     }
     if (r.status === 403) {
-      this.log.warn(this.traffic(url.pathname, r), '店铺返回 403，限流诊断')
+      this.log.warn(await this.traffic(url.pathname, r, extraHeaders?.['captcha-verify-param']), '店铺返回 403，限流诊断')
       throw new CheckoutError('店铺要求人工验证（HTTP 403）')
     }
     if (!r.ok) throw new CheckoutError('店铺请求失败（HTTP ' + r.status + '）')

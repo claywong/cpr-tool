@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadConfig } from '../src/config'
 import { LogBuffer } from '../src/lib/log'
-import { CheckoutError, defaultShops, parseShopUrl, warrantyMinutes, Shop } from '../src/clients/ldxp-shop'
+import { CheckoutError, defaultShops, parseShopUrl, warrantyMinutes, Shop, blockedSummary, captchaShape } from '../src/clients/ldxp-shop'
 import { Feishu } from '../src/clients/feishu'
 import { Restock, carRank, kickMinutes, weeklyExhausted, withPicks, type Settings } from '../src/services/restock'
 import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
@@ -553,6 +553,14 @@ describe('取货会话', () => {
     await expect(live.delivery(order)).rejects.toThrow('人工验证')
     const call = warn.mock.calls.find((c) => c[1].includes('限流诊断'))
     expect(call?.[0]).toMatchObject({ path: '/shopApi/Common/captchaStart', requests10m: 1, captchaStarts10m: 1, sessionAgeSeconds: null })
+  })
+
+  it('403 正文摘要去掉脚本、链接、IP 和令牌；凭证只输出格式', () => {
+    const text = blockedSummary('<title>Blocked</title><script>var k="secret"</script><p>IP 1.2.3.4 a@b.com https://x.cn/a?t=1 id 1234567 denied</p>')
+    expect(text).toBe('Blocked IP * * * id * denied')
+    const param = Buffer.from(JSON.stringify({ sceneId: 'x', data: 'secret' })).toString('base64')
+    expect(captchaShape(param)).toEqual({ length: param.length, format: 'base64-json', keys: ['sceneId', 'data'] })
+    expect(captchaShape(undefined)).toBeNull()
   })
 
   it('识别连续失败后冷却，不再请求验证码', async () => {
