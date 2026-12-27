@@ -410,14 +410,23 @@ export class Shop {
   private async verify() {
     this.cookies.clear()
     this.visitorId = randomBytes(8).toString('hex')
+
+    // 先尝试 HTTP 直连（小写备用路径），失败后回退到浏览器方式
+    let needBrowser = false
     for (let i = 0; i < 3; i++) {
-      // 1. 计算 POW0
       const pow0 = computePow0()
       this.log.info({ attempt: i + 1, pow0: pow0 === 'fail' ? 'fail' : 'ok' }, 'POW0 已计算')
-
-      // 2. 请求验证码图片（小写路径绕过 ESA captcha 规则，只需 POW0）
       const startHeaders: Record<string, string> = { 'X-Ld-Pow0': pow0 }
-      const c = await this.request('/shopApi/common/captchastart', { code: '' }, orderPage, startHeaders)
+      let c: Row
+      try {
+        c = await this.request('/shopApi/common/captchastart', { code: '' }, orderPage, startHeaders)
+      } catch (e) {
+        if (String((e as Error)?.message).includes('安全验证')) {
+          needBrowser = true
+          break
+        }
+        throw e
+      }
       const image = Buffer.from(await (await this.send(c.img_url, undefined, orderPage)).arrayBuffer())
       const code = await this.solve(image).catch(() => '')
       if (!/^[A-Za-z0-9]{4}$/.test(code)) {
@@ -428,7 +437,6 @@ export class Shop {
         .update(createHash('md5').update(code + c.ip).digest('hex') + 'JING')
         .digest('hex')
 
-      // 4. 提交验证码：smode=on 时用备用路径 + X-Ld-Pow
       const checkUrl = String(c.check_url ?? '')
       const checkKey = decodeURIComponent(/[?&]key=([^&#]*)/.exec(checkUrl)?.[1] ?? '')
       const checkPow = computePow(checkKey)
@@ -450,10 +458,31 @@ export class Shop {
       this.log.info({ attempt: i + 1 }, '店铺查询会话已建立')
       return
     }
+
+    if (needBrowser) {
+      await this.verifyViaBrowser()
+      return
+    }
+
     this.log.warn({ cooldownSeconds: sessionCooldown / 1000 }, '验证码连续识别失败，进入冷却')
     this.retryAt = Date.now() + sessionCooldown
     this.persist()
     throw new CheckoutError('验证码识别失败，稍后重试')
+  }
+
+  /** 通过 Playwright 浏览器完成验证（AliyunCaptcha 要求同 IP 的浏览器环境）。 */
+  private async verifyViaBrowser() {
+    const proxy = process.env.SHOP_PROXY
+    if (!proxy) throw new CheckoutError('浏览器验证需要 SHOP_PROXY 环境变量')
+    this.log.info({}, 'HTTP 安全验证名额不足，切换到浏览器方式')
+    const { browserVerify } = await import('./browser-verify')
+    const { cookies, ticket } = await browserVerify(proxy, this.contact, this.solve, this.log)
+    this.cookies.clear()
+    for (const [k, v] of cookies) this.cookies.set(k, v)
+    await this.request('/shopApi/Order/list', { status: 999, current: 1, pageSize: 1, keywords: this.contact, ticket }, orderPage)
+    this.verifiedAt = Date.now()
+    this.persist()
+    this.log.info({}, '店铺查询会话已建立（浏览器方式）')
   }
 
   private async page(current: number, token: string) {

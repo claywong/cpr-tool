@@ -460,7 +460,7 @@ describe('取货会话', () => {
       const data = init.body ? JSON.parse(init.body) : {}
       seen.push(String(url).replace('https://wzyp.cn/shopApi/', ''))
       if (blocked) return new Response('<html>403</html>', { status: 403 })
-      if (url.includes('captchaStart'))
+      if (url.toLowerCase().includes('captchastart') && !url.includes('captchaImg'))
         return reply(
           {
             img_url: 'https://wzyp.cn/shopApi/common/captchaImg.html?key=a',
@@ -470,7 +470,7 @@ describe('取货会话', () => {
           'sid=s1; path=/',
         )
       if (url.includes('captchaImg')) return new Response(Buffer.from('img'))
-      if (url.includes('captchaCheck'))
+      if (url.toLowerCase().includes('captchacheck') && !url.includes('captchaImg'))
         return data.code === 'ab12' && data.sign === md5(md5('ab121.2.3.4') + 'JING')
           ? reply({ ticket: 'tk' })
           : Response.json({ code: 0, msg: '验证码错误' })
@@ -552,7 +552,7 @@ describe('取货会话', () => {
     const { live } = shop(vi.fn(), true, undefined, { info() {}, warn })
     await expect(live.delivery(order)).rejects.toThrow('人工验证')
     const call = warn.mock.calls.find((c) => c[1].includes('限流诊断'))
-    expect(call?.[0]).toMatchObject({ path: '/shopApi/Common/captchaStart', requests10m: 1, captchaStarts10m: 1, sessionAgeSeconds: null })
+    expect(call?.[0]).toMatchObject({ path: '/shopApi/common/captchastart', requests10m: 1, captchaStarts10m: 1, sessionAgeSeconds: null })
   })
 
   it('403 正文摘要去掉脚本、链接、IP 和令牌；凭证只输出格式', () => {
@@ -575,7 +575,7 @@ describe('取货会话', () => {
   it('店铺返回 403 时抛出人工验证错误，并暂停再次请求验证码', async () => {
     const { live, seen } = shop(vi.fn(), true)
     await expect(live.delivery(order)).rejects.toThrow('人工验证')
-    expect(seen).toEqual(['Common/captchaStart'])
+    expect(seen).toEqual(['common/captchastart'])
     await expect(live.delivery(order)).rejects.toThrow('冷却')
     expect(seen).toHaveLength(1)
   })
