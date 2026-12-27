@@ -374,7 +374,10 @@ export class Shop {
     if (!body) return r.text()
     const data = (await r.json().catch(() => null)) as Row | null
     if (!data || typeof data !== 'object') throw new CheckoutError('店铺响应格式异常')
-    if (data.code !== 1 || !data.data) throw rejection(data)
+    if (data.code !== 1 || !data.data) {
+      this.log.warn({ path, code: data.code, msg: String(data.msg ?? '').slice(0, 100) }, '店铺接口返回非成功')
+      throw rejection(data)
+    }
     return data.data
   }
 
