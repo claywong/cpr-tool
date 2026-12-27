@@ -4,6 +4,7 @@ import { errText, noopLog, type Log } from '../lib/log'
 
 const origin = 'https://wzyp.cn'
 const shopUrl = (token: string) => origin + '/shop/' + token
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
 /** 只接受 https://wzyp.cn/shop/<店铺>，避免请求任意地址。 */
 export function parseShopUrl(raw: string): string {
@@ -347,6 +348,7 @@ export class Shop {
       redirect: 'error',
       signal: AbortSignal.timeout(15000),
       headers: {
+        'User-Agent': UA,
         Visitorid: this.visitorId,
         Origin: origin,
         Referer: ref,
