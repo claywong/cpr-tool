@@ -139,11 +139,13 @@ function rejection(data: Row) {
         ? '联系方式不符合要求'
         : /验证码|人机验证/.test(text)
           ? '店铺要求人工验证'
-          : /库存|缺货|售罄/.test(text)
-            ? '库存不足'
-            : /支付渠道|支付方式/.test(text)
-              ? '支付渠道不可用'
-              : '店铺返回错误'
+          : /安全验证/.test(text)
+            ? '安全验证未通过'
+            : /库存|缺货|售罄/.test(text)
+              ? '库存不足'
+              : /支付渠道|支付方式/.test(text)
+                ? '支付渠道不可用'
+                : '店铺返回错误'
   const code = /^-?\d{1,8}$/.test(String(data.code)) ? '（代码 ' + data.code + '）' : ''
   return new CheckoutError(reason + code)
 }
@@ -394,11 +396,12 @@ export class Shop {
     try {
       await this.verify()
     } catch (e) {
-      // 店铺返回 403 时暂停建立会话，避免继续请求验证码接口加重限流。
-      if (String((e as Error)?.message).includes('人工验证')) {
+      const msg = String((e as Error)?.message)
+      // 店铺返回 403 或安全验证失败时暂停建立会话，避免继续请求加重限流。
+      if (msg.includes('人工验证') || msg.includes('安全验证') || msg.includes('店铺返回错误')) {
         this.retryAt = Date.now() + sessionBlocked
         this.persist()
-        this.log.warn({ cooldownSeconds: sessionBlocked / 1000 }, '店铺拒绝验证码接口（HTTP 403），暂停建立会话')
+        this.log.warn({ cooldownSeconds: sessionBlocked / 1000, reason: msg.slice(0, 60) }, '店铺拒绝请求，暂停建立会话')
       }
       throw e
     }
