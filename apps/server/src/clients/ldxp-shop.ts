@@ -192,49 +192,6 @@ function computePow(key: string): string {
   return powSolve(`ldpow1:${key}:`) || 'fail'
 }
 
-/** 2Captcha 对阿里云验证码返回对象，请求头必须是 JSON 字符串；直接 String() 会变成 [object Object]。 */
-export function captchaVerifyParam(result: unknown): string {
-  const text = typeof result === 'string' ? result : result && typeof result === 'object' ? JSON.stringify(result) : ''
-  if (!text) throw new Error('2Captcha result: 凭证为空')
-  return text
-}
-
-/** 调用 2Captcha 解决阿里云验证码，返回 captcha-verify-param 值。 */
-async function solveAliyunCaptcha(apiKey: string, log: Log): Promise<string> {
-  const params = new URLSearchParams({
-    key: apiKey,
-    method: 'alibaba',
-    pageurl: origin + '/order',
-    scene_id: 'n2c27ds0',
-    prefix: 'esa-sis5p4b9qz',
-    region: 'cn',
-    api_get_lib: 'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js',
-    json: '1',
-  })
-  const submitRes = await fetch('https://2captcha.com/in.php', {
-    method: 'POST',
-    body: params,
-    signal: AbortSignal.timeout(15000),
-  })
-  const submitData = (await submitRes.json()) as Record<string, any>
-  if (submitData.status !== 1) throw new Error('2Captcha submit: ' + String(submitData.request ?? submitData.error_text ?? 'unknown'))
-  const taskId = String(submitData.request)
-  log.info({ taskId }, '2Captcha 任务已提交')
-
-  for (let i = 0; i < 24; i++) {
-    await delay(5000)
-    const r = await fetch(`https://2captcha.com/res.php?key=${encodeURIComponent(apiKey)}&action=get&id=${encodeURIComponent(taskId)}&json=1`, {
-      signal: AbortSignal.timeout(15000),
-    })
-    const d = (await r.json()) as Record<string, any>
-    if (d.status === 1) {
-      log.info({}, '2Captcha 解题成功')
-      return captchaVerifyParam(d.request)
-    }
-    if (d.request !== 'CAPCHA_NOT_READY') throw new Error('2Captcha result: ' + String(d.request))
-  }
-  throw new Error('2Captcha: 超时')
-}
 
 /** 店铺返回 403 后，暂停建立会话的时间。 */
 const sessionBlocked = 600000
@@ -324,7 +281,6 @@ export class Shop {
     private readonly shops: ShopInfo[] = defaultShops,
     private readonly log: Log = noopLog,
     private readonly store?: SessionStore,
-    private readonly captchaKey?: string,
   ) {
     this.restore()
   }
@@ -449,22 +405,9 @@ export class Shop {
       const pow0 = computePow0()
       this.log.info({ attempt: i + 1, pow0: pow0 === 'fail' ? 'fail' : 'ok' }, 'POW0 已计算')
 
-      // 2. 尝试 2Captcha 获取阿里云验证凭证
-      let captchaParam: string | undefined
-      let startPath = '/shopApi/common/captchastart'
-      if (this.captchaKey) {
-        try {
-          captchaParam = await solveAliyunCaptcha(this.captchaKey, this.log)
-          startPath = '/shopApi/Common/captchaStart'
-        } catch (e) {
-          this.log.warn({ error: errText(e) }, '2Captcha 解题失败，使用备用路径')
-        }
-      }
+      // 2. 请求验证码图片（小写路径绕过 ESA captcha 规则，只需 POW0）
       const startHeaders: Record<string, string> = { 'X-Ld-Pow0': pow0 }
-      if (captchaParam) startHeaders['captcha-verify-param'] = captchaParam
-
-      // 3. 请求验证码图片
-      const c = await this.request(startPath, { code: '' }, orderPage, startHeaders)
+      const c = await this.request('/shopApi/common/captchastart', { code: '' }, orderPage, startHeaders)
       const image = Buffer.from(await (await this.send(c.img_url, undefined, orderPage)).arrayBuffer())
       const code = await this.solve(image).catch(() => '')
       if (!/^[A-Za-z0-9]{4}$/.test(code)) {
@@ -494,7 +437,7 @@ export class Shop {
       await this.request('/shopApi/Order/list', { status: 999, current: 1, pageSize: 1, keywords, ticket: checked.ticket }, orderPage)
       this.verifiedAt = Date.now()
       this.persist()
-      this.log.info({ attempt: i + 1, via: captchaParam ? '2captcha' : 'fallback' }, '店铺查询会话已建立')
+      this.log.info({ attempt: i + 1 }, '店铺查询会话已建立')
       return
     }
     this.log.warn({ cooldownSeconds: sessionCooldown / 1000 }, '验证码连续识别失败，进入冷却')

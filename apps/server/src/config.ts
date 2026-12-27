@@ -34,8 +34,6 @@ export interface AppConfig {
     queryPassword?: string; complaintEmail?: string; complaintPassword?: string
     /** 店铺请求使用的 HTTP 代理。店铺 CDN 会拦截部分机房出口，需要时用它换出口。 */
     shopProxy?: string
-    /** 2Captcha API Key，用于解决店铺阿里云验证。 */
-    captchaKey?: string
   }
 }
 
@@ -86,7 +84,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     restock: {
       queryPassword: env.RESTOCK_QUERY_PASSWORD,
       shopProxy: shopProxy || undefined,
-      captchaKey: env.TWOCAPTCHA_KEY?.trim() || undefined,
       complaintEmail: env.RESTOCK_COMPLAINT_EMAIL?.trim(),
       complaintPassword: env.RESTOCK_COMPLAINT_PASSWORD?.trim(),
       appId: env.RESTOCK_FEISHU_APP_ID?.trim(), secret: env.RESTOCK_FEISHU_APP_SECRET?.trim(),
