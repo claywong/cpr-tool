@@ -192,6 +192,13 @@ function computePow(key: string): string {
   return powSolve(`ldpow1:${key}:`) || 'fail'
 }
 
+/** 2Captcha 对阿里云验证码返回对象，请求头必须是 JSON 字符串；直接 String() 会变成 [object Object]。 */
+export function captchaVerifyParam(result: unknown): string {
+  const text = typeof result === 'string' ? result : result && typeof result === 'object' ? JSON.stringify(result) : ''
+  if (!text) throw new Error('2Captcha result: 凭证为空')
+  return text
+}
+
 /** 调用 2Captcha 解决阿里云验证码，返回 captcha-verify-param 值。 */
 async function solveAliyunCaptcha(apiKey: string, log: Log): Promise<string> {
   const params = new URLSearchParams({
@@ -222,7 +229,7 @@ async function solveAliyunCaptcha(apiKey: string, log: Log): Promise<string> {
     const d = (await r.json()) as Record<string, any>
     if (d.status === 1) {
       log.info({}, '2Captcha 解题成功')
-      return String(d.request)
+      return captchaVerifyParam(d.request)
     }
     if (d.request !== 'CAPCHA_NOT_READY') throw new Error('2Captcha result: ' + String(d.request))
   }
@@ -351,7 +358,7 @@ export class Shop {
     const within = (ms: number) => this.sent.filter((x) => now - x.at < ms)
     const headers: Record<string, string> = {}
     r.headers?.forEach?.((v, k) => {
-      if (/^(retry-after|ratelimit|x-ratelimit|server|via|cf-ray|x-waf|x-tengine|x-ca-|x-esa|content-type)/i.test(k)) headers[k] = v.slice(0, 100)
+      if (/^(retry-after|ratelimit|x-ratelimit|server|via|cf-ray|x-waf|x-tengine|x-ca-|x-esa|x-captcha-|content-type)/i.test(k)) headers[k] = v.slice(0, 100)
     })
     return {
       path,

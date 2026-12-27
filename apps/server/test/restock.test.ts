@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadConfig } from '../src/config'
 import { LogBuffer } from '../src/lib/log'
-import { CheckoutError, defaultShops, parseShopUrl, warrantyMinutes, Shop, blockedSummary, captchaShape } from '../src/clients/ldxp-shop'
+import { CheckoutError, defaultShops, parseShopUrl, warrantyMinutes, Shop, blockedSummary, captchaShape, captchaVerifyParam } from '../src/clients/ldxp-shop'
 import { Feishu } from '../src/clients/feishu'
 import { Restock, carRank, kickMinutes, weeklyExhausted, withPicks, type Settings } from '../src/services/restock'
 import { startFakeSub2api, type FakeSub2api } from './fake-sub2api'
@@ -561,6 +561,13 @@ describe('取货会话', () => {
     const param = Buffer.from(JSON.stringify({ sceneId: 'x', data: 'secret' })).toString('base64')
     expect(captchaShape(param)).toEqual({ length: param.length, format: 'base64-json', keys: ['sceneId', 'data'] })
     expect(captchaShape(undefined)).toBeNull()
+  })
+
+  it('2Captcha 返回对象时序列化为 JSON，不得变成 [object Object]', () => {
+    const result = { sceneId: 's', certifyId: 'c', deviceToken: 'd', data: 'x' }
+    expect(JSON.parse(captchaVerifyParam(result))).toEqual(result)
+    expect(captchaVerifyParam('raw')).toBe('raw')
+    expect(() => captchaVerifyParam(undefined)).toThrow('凭证为空')
   })
 
   it('识别连续失败后冷却，不再请求验证码', async () => {
