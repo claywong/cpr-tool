@@ -95,13 +95,16 @@ export async function browserVerify(
       }
 
       // 等待 AliyunCaptcha 弹窗并点击复选框
-      await page.waitForSelector('#aliyunCaptcha-checkbox-body', { timeout: 10000 }).catch(() => {})
+      // 实测：鼠标先移到复选框图标中心再按下才会触发阿里云验证。原先移到条上方再点击条内其它位置，阿里云收不到验证请求。
+      await page.waitForSelector('#aliyunCaptcha-checkbox-icon', { timeout: 10000 }).catch(() => {})
       await page.waitForTimeout(1000)
-      const cb = await page.locator('#aliyunCaptcha-checkbox-body').boundingBox().catch(() => null)
+      const cb = await page.locator('#aliyunCaptcha-checkbox-icon').boundingBox().catch(() => null)
       if (cb) {
-        await page.mouse.move(cb.x + 100, cb.y - 30)
-        await page.waitForTimeout(200)
-        await page.mouse.click(cb.x + 20 + Math.random() * 50, cb.y + 10 + Math.random() * 15)
+        await page.mouse.move(cb.x - 60, cb.y + 40)
+        await page.mouse.move(cb.x + cb.width / 2, cb.y + cb.height / 2, { steps: 10 })
+        await page.mouse.down()
+        await page.waitForTimeout(110)
+        await page.mouse.up()
       }
 
       // 等待 captchaStart
