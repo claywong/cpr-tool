@@ -112,6 +112,7 @@ export async function buildApp({ config, authSite, sub2api, now }: BuildOptions)
     undefined,
     logs.wrap(app.log.child({ module: 'shop' }), 'shop'),
     { load: () => repo.getShopSession<SessionState>(), save: (state) => repo.setShopSession(state) },
+    config.restock?.captchaKey,
   )
   // 旧订单导入的账号补上订单号，只补还没有订单号的账号。
   for (const o of repo.purchases<{ trade?: string; local?: number[] }>(true)) if (o.trade && o.local?.length) repo.backfillOrderNo(o.local, o.trade)

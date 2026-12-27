@@ -169,6 +169,66 @@ export const recognize: Solver = async (image) => {
   return String(await (await ocr).classification(image)).replace(/\s/g, '')
 }
 
+/** ESA 计算题：sha256(prefix + n) 前 POW_HEX 个 hex 位为 0。 */
+function powSolve(prefix: string, limit = 5_000_000): string {
+  const zeros = '000'
+  for (let n = 0; n < limit; n++) {
+    if (createHash('sha256').update(prefix + n).digest('hex').startsWith(zeros)) return String(n)
+  }
+  return ''
+}
+
+/** captchaStart 用：X-Ld-Pow0 = timestamp.random16hex.answer */
+function computePow0(): string {
+  const ts = String(Math.floor(Date.now() / 1000))
+  const r = randomBytes(8).toString('hex')
+  const n = powSolve(`ldpow0:${ts}:${r}:`)
+  return n ? `${ts}.${r}.${n}` : 'fail'
+}
+
+/** captchaCheck 用：X-Ld-Pow = answer（仅数字） */
+function computePow(key: string): string {
+  if (!/^[0-9a-zA-Z]{1,64}$/.test(key)) return 'fail'
+  return powSolve(`ldpow1:${key}:`) || 'fail'
+}
+
+/** 调用 2Captcha 解决阿里云验证码，返回 captcha-verify-param 值。 */
+async function solveAliyunCaptcha(apiKey: string, log: Log): Promise<string> {
+  const params = new URLSearchParams({
+    key: apiKey,
+    method: 'alibaba',
+    pageurl: origin + '/order',
+    scene_id: 'n2c27ds0',
+    prefix: 'esa-sis5p4b9qz',
+    region: 'cn',
+    api_get_lib: 'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js',
+    json: '1',
+  })
+  const submitRes = await fetch('https://2captcha.com/in.php', {
+    method: 'POST',
+    body: params,
+    signal: AbortSignal.timeout(15000),
+  })
+  const submitData = (await submitRes.json()) as Record<string, any>
+  if (submitData.status !== 1) throw new Error('2Captcha submit: ' + String(submitData.request ?? submitData.error_text ?? 'unknown'))
+  const taskId = String(submitData.request)
+  log.info({ taskId }, '2Captcha 任务已提交')
+
+  for (let i = 0; i < 24; i++) {
+    await delay(5000)
+    const r = await fetch(`https://2captcha.com/res.php?key=${encodeURIComponent(apiKey)}&action=get&id=${encodeURIComponent(taskId)}&json=1`, {
+      signal: AbortSignal.timeout(15000),
+    })
+    const d = (await r.json()) as Record<string, any>
+    if (d.status === 1) {
+      log.info({}, '2Captcha 解题成功')
+      return String(d.request)
+    }
+    if (d.request !== 'CAPCHA_NOT_READY') throw new Error('2Captcha result: ' + String(d.request))
+  }
+  throw new Error('2Captcha: 超时')
+}
+
 /** 店铺返回 403 后，暂停建立会话的时间。 */
 const sessionBlocked = 600000
 const sessionCooldown = 300000 // 识别失败后冷却，避免触发店铺风控
@@ -229,6 +289,7 @@ export class Shop {
     private readonly shops: ShopInfo[] = defaultShops,
     private readonly log: Log = noopLog,
     private readonly store?: SessionStore,
+    private readonly captchaKey?: string,
   ) {
     this.restore()
   }
@@ -275,7 +336,7 @@ export class Shop {
     }
   }
 
-  private async send(href: string, body: Row | undefined, ref: string, file?: ReturnType<typeof multipart>) {
+  private async send(href: string, body: Row | undefined, ref: string, file?: ReturnType<typeof multipart>, extraHeaders?: Record<string, string>) {
     const url = new URL(href, origin)
     if (url.origin !== origin || !url.pathname.startsWith('/shopApi/')) throw Error('店铺地址异常')
     const at = Math.max(this.next, Date.now())
@@ -295,6 +356,7 @@ export class Shop {
         Referer: ref,
         'Content-Type': file?.type ?? 'application/json',
         ...(cookie ? { Cookie: cookie } : {}),
+        ...extraHeaders,
       },
       body: file ? new Uint8Array(file.body) : body ? JSON.stringify(body) : undefined,
     })
@@ -311,8 +373,8 @@ export class Shop {
     return r
   }
 
-  private async request(path: string, body: Row | undefined, ref: string) {
-    const r = await this.send(path, body, ref)
+  private async request(path: string, body: Row | undefined, ref: string, extraHeaders?: Record<string, string>) {
+    const r = await this.send(path, body, ref, undefined, extraHeaders)
     if (!body) return r.text()
     const data = (await r.json().catch(() => null)) as Row | null
     if (!data || typeof data !== 'object') throw new CheckoutError('店铺响应格式异常')
@@ -343,7 +405,26 @@ export class Shop {
 
   private async verify() {
     for (let i = 0; i < 3; i++) {
-      const c = await this.request('/shopApi/Common/captchaStart', { code: '' }, orderPage)
+      // 1. 计算 POW0
+      const pow0 = computePow0()
+      this.log.info({ attempt: i + 1, pow0: pow0 === 'fail' ? 'fail' : 'ok' }, 'POW0 已计算')
+
+      // 2. 尝试 2Captcha 获取阿里云验证凭证
+      let captchaParam: string | undefined
+      let startPath = '/shopApi/common/captchastart'
+      if (this.captchaKey) {
+        try {
+          captchaParam = await solveAliyunCaptcha(this.captchaKey, this.log)
+          startPath = '/shopApi/Common/captchaStart'
+        } catch (e) {
+          this.log.warn({ error: errText(e) }, '2Captcha 解题失败，使用备用路径')
+        }
+      }
+      const startHeaders: Record<string, string> = { 'X-Ld-Pow0': pow0 }
+      if (captchaParam) startHeaders['captcha-verify-param'] = captchaParam
+
+      // 3. 请求验证码图片
+      const c = await this.request(startPath, { code: '' }, orderPage, startHeaders)
       const image = Buffer.from(await (await this.send(c.img_url, undefined, orderPage)).arrayBuffer())
       const code = await this.solve(image).catch(() => '')
       if (!/^[A-Za-z0-9]{4}$/.test(code)) {
@@ -353,7 +434,15 @@ export class Shop {
       const sign = createHash('md5')
         .update(createHash('md5').update(code + c.ip).digest('hex') + 'JING')
         .digest('hex')
-      const checked = await this.request(c.check_url, { code, sign }, orderPage).catch((e) => {
+
+      // 4. 提交验证码：smode=on 时用备用路径 + X-Ld-Pow
+      const checkUrl = String(c.check_url ?? '')
+      const checkKey = decodeURIComponent(/[?&]key=([^&#]*)/.exec(checkUrl)?.[1] ?? '')
+      const checkPow = computePow(checkKey)
+      const checkPath = checkUrl.replace('captchaCheck.html', 'captchacheck.html')
+      const checkHeaders: Record<string, string> = { 'X-Ld-Pow': checkPow }
+
+      const checked = await this.request(checkPath, { code, sign }, orderPage, checkHeaders).catch((e) => {
         if (/HTTP/.test(String(e?.message))) throw e
         return null
       })
@@ -365,7 +454,7 @@ export class Shop {
       await this.request('/shopApi/Order/list', { status: 999, current: 1, pageSize: 1, keywords, ticket: checked.ticket }, orderPage)
       this.verifiedAt = Date.now()
       this.persist()
-      this.log.info({ attempt: i + 1 }, '店铺查询会话已建立')
+      this.log.info({ attempt: i + 1, via: captchaParam ? '2captcha' : 'fallback' }, '店铺查询会话已建立')
       return
     }
     this.log.warn({ cooldownSeconds: sessionCooldown / 1000 }, '验证码连续识别失败，进入冷却')

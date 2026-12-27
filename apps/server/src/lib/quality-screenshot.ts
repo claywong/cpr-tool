@@ -40,7 +40,8 @@ export function qualityScreenshot(baseUrl: string, adminKey: string): Capture {
       page.setDefaultTimeout(60000)
       await page.goto(baseUrl + '/admin/account-quality', { waitUntil: 'networkidle', timeout: 60000 })
       await page.getByPlaceholder('搜索账号、模型或规则编号').fill(account.label)
-      await page.getByText(account.label).first().click()
+      // 页面面板互相遮挡时鼠标点不到（账号列表会被压成一条缝），直接向元素派发点击事件。
+      await page.getByText(account.label).first().dispatchEvent('click')
       await page
         .locator('tr, li, article, [class*=operation]')
         .filter({ hasText: roundLabel(record.at) })
@@ -48,7 +49,7 @@ export function qualityScreenshot(baseUrl: string, adminKey: string): Capture {
         .last()
         .getByText('详情')
         .first()
-        .click()
+        .dispatchEvent('click')
       // 抽屉里必须是这个账号的失败回答，否则不截图。
       await page.getByText('检测轮次详情').waitFor()
       await page.getByText('实际回答').waitFor()
