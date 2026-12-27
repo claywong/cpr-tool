@@ -54,7 +54,7 @@ export interface Settings {
 }
 const defaults: Settings = { enabled: false, dryRun: true, interval: 60, budget: 500, rules: [] }
 /** 自动核查适用的人工核对原因。店铺已关闭订单和金额不符不在其中。 */
-const RECHECKABLE = /人工验证|交付格式异常|付款后发货或导入等待超时|未确认支付或发货|同邮箱账号|本地账号重复/
+const RECHECKABLE = /人工验证|需人工核对|交付格式异常|付款后发货或导入等待超时|未确认支付或发货|同邮箱账号|本地账号重复/
 type State = 'creating' | 'waiting' | 'paid' | 'importing' | 'testing' | 'review' | 'done' | 'closed'
 interface Purchase {
   id: string
