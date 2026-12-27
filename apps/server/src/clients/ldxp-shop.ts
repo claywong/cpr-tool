@@ -403,6 +403,8 @@ export class Shop {
   }
 
   private async verify() {
+    this.cookies.clear()
+    this.visitorId = randomBytes(8).toString('hex')
     for (let i = 0; i < 3; i++) {
       // 1. 计算 POW0
       const pow0 = computePow0()
