@@ -4,13 +4,30 @@
  *
  * @author wangzhong
  */
-import { chromium } from 'playwright'
+import { chromium, type Page } from 'playwright'
 import type { Capture } from '../services/complaint'
 
 const user = { id: 1, email: 'admin@local', username: 'admin', role: 'admin', status: 'active', balance: 0, concurrency: 1 }
 
 /** 页面按北京时间显示检测开始时间，用它定位记录行。 */
 export const roundLabel = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+
+/** 逐条点开本轮回答，停在判题「答案不符」的那条。抽屉默认选中第 1 条，它可能是通过的。 */
+async function selectMismatch(page: Page) {
+  const answers = page.locator('.result-navigation button')
+  await answers.first().waitFor()
+  const total = await answers.count()
+  for (let i = 0; i < total; i++) {
+    const answer = answers.nth(i)
+    await answer.dispatchEvent('click')
+    // 回答读到后，列表里的「点击读取」才换成判定结果。
+    await answer.filter({ hasNotText: '点击读取' }).waitFor()
+    if (!(await answer.innerText()).includes('答案不符')) continue
+    await page.getByTestId('quality-result-badge').filter({ hasText: '答案不符' }).waitFor()
+    return
+  }
+  throw Error('本轮没有答案不符的回答')
+}
 
 export function qualityScreenshot(baseUrl: string, adminKey: string): Capture {
   return async (account, record) => {
@@ -52,8 +69,8 @@ export function qualityScreenshot(baseUrl: string, adminKey: string): Capture {
         .dispatchEvent('click')
       // 抽屉里必须是这个账号的失败回答，否则不截图。
       await page.getByText('检测轮次详情').waitFor()
+      await selectMismatch(page)
       await page.getByText('实际回答').waitFor()
-      await page.getByText('答案不符').first().waitFor()
       await page.waitForTimeout(500)
       return await page.screenshot({ type: 'png', clip: { x: 448, y: 0, width: 1152, height: 760 } })
     } finally {
