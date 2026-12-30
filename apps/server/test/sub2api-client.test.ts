@@ -185,3 +185,27 @@ describe('Sub2apiClient（对 sub2api 桩）', () => {
     await expect(c.deleteAccounts([String(b.id)])).rejects.toThrow('删除 sub2api 账号失败')
   })
 })
+
+describe('qualityRecords：只有账号被隔离的轮次才算降智', () => {
+  const row = (action: string, error = 'answer_mismatch') => ({
+    started_at: '2026-12-30T04:00:00Z',
+    status: error ? 'failed' : 'success',
+    error_message: error,
+    quality_action: action,
+  })
+  it.each([
+    ['groups_removed', true],
+    ['already_quarantined', true],
+    ['scheduling_disabled', true],
+    ['models_isolated', true],
+    ['passed', false],
+    ['inconclusive', false],
+    ['failure_counted:1/2', false],
+    ['', false],
+  ])('动作 %s → %s', async (action, degraded) => {
+    const call = async (url: unknown) =>
+      Response.json(String(url).includes('/results') ? [row(action)] : [{ id: 1, account_id: 7, pelican_config: { quality: {} } }])
+    const client = new Sub2apiClient('http://x', 'k', { retries: 0, fetchImpl: call as typeof fetch })
+    expect((await client.qualityRecords('7', 0)).map((r) => r.degraded)).toEqual([degraded])
+  })
+})

@@ -404,3 +404,7 @@ cpr-tool/
 | 监控或店铺查询失败 | 30 分钟 |
 
 接收人同付款链接（`RESTOCK_FEISHU_*`），夜间照常发送。未解决时每 2 小时提醒一次；发过报警的分组补足后发一条恢复通知。发送失败下一轮重发。不覆盖 cpr 服务停止和自动补货关闭两种情况。
+
+## 18. 自动售后的降智判定（2026-12-30）
+
+检测记录算降智，需同时满足：回答判定 `answer_mismatch`；该轮 `quality_action` 是 `groups_removed`、`scheduling_disabled`、`models_isolated` 或 `already_quarantined`。一轮多个回答里少数答错、整轮 `passed`（账号状态未变）时不提交售后。`inconclusive` 和 `failure_counted`（未达确认轮数）同样不提交。下单后的即时检测（`checkQuality`）不受影响。

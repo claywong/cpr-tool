@@ -155,6 +155,12 @@ export function classifyError(message: string | null | undefined): string | null
 
 const CANDY_TIMEOUT_MS = 180_000
 
+/**
+ * 本轮把账号隔离了（或账号已在隔离中）的 quality_action。
+ * 其余动作（passed、inconclusive、failure_counted 等）没有改变账号状态，单个回答答错不算降智。
+ */
+const QUARANTINE_ACTIONS = new Set(['groups_removed', 'scheduling_disabled', 'models_isolated', 'already_quarantined'])
+
 export interface QualityRecord {
   /** 检测开始时间，毫秒时间戳 */
   at: number
@@ -542,7 +548,7 @@ export class Sub2apiClient {
     return plans
   }
 
-  /** 账号在 since 之后完成的质量检测记录。只有判题「答案不符」算降智，上游报错不算。 */
+  /** 账号在 since 之后完成的质量检测记录。回答「答案不符」且本轮隔离了账号才算降智，上游报错不算。 */
   async qualityRecords(account: string, since: number): Promise<QualityRecord[]> {
     const plans = (await this.qualityPlans()).filter((p) => String(p.account_id) === account && p.pelican_config?.quality)
     const records: QualityRecord[] = []
@@ -553,7 +559,8 @@ export class Sub2apiClient {
       for (const r of rows) {
         const at = Date.parse(r.started_at)
         if (!(at >= since)) continue
-        records.push({ at, degraded: r.status === 'failed' && r.error_message === 'answer_mismatch' })
+        const degraded = r.status === 'failed' && r.error_message === 'answer_mismatch' && QUARANTINE_ACTIONS.has(r.quality_action)
+        records.push({ at, degraded })
       }
     }
     return records.sort((a, b) => b.at - a.at)
