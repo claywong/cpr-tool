@@ -7,6 +7,7 @@ import type { AccountUsage, Sub2apiClient } from '../clients/sub2api-client'
 import type { Repository } from '../db/repository'
 import { parseAccountLines } from '../lib/parse-accounts'
 import { errText, noopLog, type Log } from '../lib/log'
+import { ShortageAlert, type Cause, type Observation } from './restock-alert'
 import { list, obj } from '../lib/raw'
 import type { GuardService } from './guard'
 import type { JobRunner } from './job-runner'
@@ -261,6 +262,15 @@ export function kickMinutes(title: string) {
 
 type ShopPort = Pick<Shop, 'catalog' | 'prepare' | 'buy' | 'delivery' | 'inspect'>
 type Bot = Pick<Feishu, 'send' | 'ready'>
+/** 补货检查抛错时的报警原因。 */
+function failureCause(message: string): Cause {
+  if (message === '超过预算') return { kind: 'budget', reason: '今日预算不够', action: '提高每日预算，或等次日预算重置' }
+  if (message === '分组不可用') return { kind: 'config', reason: '分组不可用', action: '检查 Sub2API 分组是否停用或删除' }
+  if (message === '联系方式不符合商品要求')
+    return { kind: 'config', reason: message, action: '修改 RESTOCK_CONTACT 并重启' }
+  return { kind: 'query', reason: message || '监控或店铺查询失败', action: '查看 cpr 日志，检查 Sub2API 运维监控和店铺接口' }
+}
+
 export class Restock {
   private timer?: NodeJS.Timeout
   private running?: Promise<void>
@@ -280,7 +290,10 @@ export class Restock {
     private log: Log = noopLog,
     private guard?: Pick<GuardService, 'recoverable'>,
     private complainant?: Pick<Complainant, 'file'>,
-  ) {}
+  ) {
+    this.alert = new ShortageAlert(repo, bot, log)
+  }
+  private readonly alert: ShortageAlert
   private lastNote = new Map<string, string>()
   private lastDelivery = new Map<string, string>()
   private lastTune = new Map<string, string>()
@@ -509,6 +522,7 @@ export class Restock {
     if (!forced)
       await this.restoreConcurrency(s).catch((e) => this.log.warn({ error: errText(e) }, '恢复账号并发失败，下次重试'))
     if (!forced) {
+      this.alert.keep(s.enabled && !s.dryRun ? s.rules.filter((r) => r.enabled).map((r) => r.group) : [])
       if (!s.enabled || (!force && Date.now() < this.next)) return
       this.next = Date.now() + s.interval * 1000
     }
@@ -525,11 +539,24 @@ export class Restock {
           this.log.info({ group: r.group, available }, '补货决策：' + message)
         }
       }
+      // 缺号报警只看自动补货；仅模拟和强制补货不计时。
+      let stock: Observation['stock']
+      const seen = (available: number, name: string, threshold: number) => {
+        stock = { name, available, threshold, unit: rule.targetConcurrency == null ? '账号' : '并发' }
+      }
+      const watch = async (cause?: Cause) => {
+        if (!forced && !s.dryRun) await this.alert.observe(r.group, { stock, cause })
+      }
       try {
         // 等待付款期间也要调整并发，所以放在订单占用判断之前。
         if (!forced && rule.boost) await this.tune(rule, s.dryRun)
         if (!forced && blocked.has(r.group)) {
           note('订单占用，暂停新购')
+          if (!s.dryRun) {
+            const inv = await this.inventory(rule)
+            seen(inv.available, inv.name, this.demand(rule).threshold)
+            await watch(this.orderCause(r.group))
+          }
           continue
         }
         const {
@@ -540,10 +567,17 @@ export class Restock {
           product: p,
           quantity: planned,
           message,
-        } = await this.evaluate(rule, s.budget, forced)
+          overBudget,
+        } = await this.evaluate(rule, s.budget, forced, seen)
         if (!p) {
           if (available >= target && !forced) this.split(r.group, 0)
           note(message, available)
+          await watch(
+            this.orderCause(r.group) ??
+              (overBudget
+                ? { kind: 'budget', reason: '今日预算不够', action: '提高每日预算，或等次日预算重置' }
+                : { kind: 'product', reason: '没有合格商品（无货、超过单价上限或起购量过大）', action: '检查店铺商品，调整单价上限或添加店铺' }),
+          )
           continue
         }
         if (s.dryRun) {
@@ -552,10 +586,12 @@ export class Restock {
         }
         if (!this.bot.ready || !this.contact) {
           note('飞书或联系方式缺失')
+          await watch({ kind: 'config', reason: '飞书或联系方式缺失', action: '补全服务器 .env 并重启' })
           continue
         }
         if (r.plan && !(await this.sources()).some((x) => x.id === r.plan)) {
           note('指定质量计划不可用', available)
+          await watch({ kind: 'config', reason: '指定质量计划不可用', action: '在补货策略里重新选择质量计划' })
           continue
         }
         this.log.info(
@@ -567,6 +603,8 @@ export class Restock {
         const quantity = forced ? planned : Math.min(planned, this.missing(rule, fresh.available))
         if ((!forced && fresh.available >= threshold) || quantity < p.min) {
           note('缺口变化，本轮跳过' + fresh.qualityNote, fresh.available)
+          seen(fresh.available, fresh.name, threshold)
+          await watch({ kind: 'product', reason: '缺口小于商品起购量', action: '检查店铺商品的起购量' })
           continue
         }
         if (revision !== this.version || this.stopping) return
@@ -620,6 +658,8 @@ export class Restock {
         }
         note(o.message + fresh.qualityNote, fresh.available)
         await this.notify(o)
+        seen(fresh.available, fresh.name, threshold)
+        await watch(this.orderCause(r.group))
       } catch (e) {
         const message = e instanceof Error ? e.message : ''
         this.log.warn({ group: r.group, error: errText(e) }, '补货检查失败，本轮暂停')
@@ -643,6 +683,7 @@ export class Restock {
             ? message + '，本轮暂停'
             : '监控或店铺查询失败，本轮暂停',
         )
+        await watch(failureCause(message))
       }
     }
   }
@@ -702,13 +743,36 @@ export class Restock {
     return { ...result, message: result.message + effective.note }
   }
 
-  private async evaluate(r: Rule, budget: number, forced = false) {
-    const { available, name, qualityNote } = await this.inventory(r)
+  /** 目标值与触发补货的门槛；账号模式下拆单未补齐时门槛提高到目标。 */
+  private demand(r: Rule) {
     const capacityMode = r.targetConcurrency != null
     const target = r.targetConcurrency ?? r.target
     const split = this.repo.getSetting<Record<string, number>>('restock-splits')?.[r.group] ?? 0
-    const threshold = capacityMode || split > 0 ? target : r.min
-    const base = { available, name, target, threshold, quantity: 0, product: null }
+    return { capacityMode, target, split, threshold: capacityMode || split > 0 ? target : r.min }
+  }
+
+  /** 占住分组的未结订单；人工核对的订单优先报告。 */
+  private orderCause(group: string): Cause | undefined {
+    const open = this.repo.purchases<Purchase>().filter((o) => o.group === group && active(o))
+    const o = open.find((x) => x.state === 'review') ?? open[0]
+    if (!o) return undefined
+    return {
+      kind: 'order',
+      reason: '订单 ' + (o.trade || o.id) + ' 占住分组：' + o.message,
+      action:
+        o.state === 'review'
+          ? '到 cpr「采购订单」人工核对，处理完后解除占用'
+          : o.state === 'waiting'
+            ? '完成付款'
+            : '到 cpr「采购订单」查看进度',
+    }
+  }
+
+  private async evaluate(r: Rule, budget: number, forced = false, seen?: (available: number, name: string, threshold: number) => void) {
+    const { available, name, qualityNote } = await this.inventory(r)
+    const { capacityMode, target, split, threshold } = this.demand(r)
+    seen?.(available, name, threshold)
+    const base = { available, name, target, threshold, quantity: 0, product: null, overBudget: false }
     if (!forced && this.repo.purchases<Purchase>().some((o) => o.group === r.group))
       return { ...base, message: '原订单占用，暂停新购' + qualityNote }
     if (!forced && available >= threshold) return { ...base, message: '无需补货' + qualityNote }
@@ -717,10 +781,12 @@ export class Restock {
     const remaining = Math.round(budget * 100) - this.view().spent
     // 强制补货不看缺口，每次固定买 1 个；起购量大于 1 的商品跳过。
     const gap = forced ? Infinity : Math.min(capacityMode ? Infinity : split || target, this.missing(r, available))
+    const count = (product: Product, affordable: number) => Math.min(gap, forced ? 1 : r.limit, product.stock, affordable)
+    const fits = (product: Product, quantity: number) =>
+      !product.reason && product.minutes >= 30 && product.price <= Math.round(r.price * 100) && quantity >= product.min
     for (const product of products) {
-      const quantity = Math.min(gap, forced ? 1 : r.limit, product.stock, Math.floor(remaining / product.price))
-      if (product.reason || product.minutes < 30 || product.price > Math.round(r.price * 100) || quantity < product.min)
-        continue
+      const quantity = count(product, Math.floor(remaining / product.price))
+      if (!fits(product, quantity)) continue
       return {
         ...base,
         product,
@@ -735,7 +801,9 @@ export class Restock {
           qualityNote,
       }
     }
-    return { ...base, message: '没有符合库存、单价和预算的商品' + qualityNote }
+    // 不看预算时有合格商品，说明卡在预算上。
+    const overBudget = products.some((product) => fits(product, count(product, Infinity)))
+    return { ...base, overBudget, message: '没有符合库存、单价和预算的商品' + qualityNote }
   }
 
   private staleNote = ''

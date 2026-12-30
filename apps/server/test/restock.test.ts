@@ -1307,3 +1307,80 @@ it.each([
     expect(JSON.stringify(bot.send.mock.calls)).toContain('质保期内降智率 16.7%；已自动提交售后')
   }
 })
+
+describe('缺号报警', () => {
+  const alerts = () => bot.send.mock.calls.filter((c) => c[3] === 'Sub2API 缺号报警').map((c) => c[0] as string)
+  const minute = 60_000
+  // 只伪造 Date，定时器和网络请求保持真实。
+  beforeEach(() => vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-30T04:00:00Z') }))
+  afterEach(() => {
+    vi.useRealTimers()
+    shop.catalog.mockImplementation(async () => [product])
+  })
+  const after = async (minutes: number) => {
+    vi.setSystemTime(Date.now() + minutes * minute)
+    await service.tick()
+  }
+
+  it('没有合格商品满 30 分钟才报警，2 小时内不重复，补足后发一条恢复通知', async () => {
+    shop.catalog.mockResolvedValue([])
+    await service.tick()
+    await after(29)
+    expect(alerts()).toHaveLength(0)
+    await after(2)
+    expect(alerts()).toHaveLength(1)
+    expect(alerts()[0]).toContain('缺号 31 分钟')
+    expect(alerts()[0]).toContain('可用账号 0 / 目标 2')
+    expect(alerts()[0]).toContain('没有合格商品')
+    await after(60)
+    expect(alerts()).toHaveLength(1)
+    await after(61)
+    expect(alerts()).toHaveLength(2)
+    vi.spyOn(service as any, 'inventory').mockResolvedValue({ name: '分组二', available: 5, changes: [], qualityNote: '' })
+    await after(1)
+    expect(alerts()[2]).toContain('缺号已恢复')
+    await after(1)
+    expect(alerts()).toHaveLength(3)
+  })
+
+  it('订单占住分组满 15 分钟报警，带订单号和处理动作', async () => {
+    await service.tick()
+    await after(14)
+    expect(alerts()).toHaveLength(0)
+    await after(2)
+    expect(alerts()).toHaveLength(1)
+    expect(alerts()[0]).toContain('订单 001 占住分组')
+    expect(shop.buy).toHaveBeenCalledTimes(1)
+  })
+
+  it('预算不够与无货分开报告', async () => {
+    service.save({ ...structuredClone(cfg), budget: 1 })
+    await service.tick()
+    await after(11)
+    expect(alerts()[0]).toContain('今日预算不够')
+  })
+
+  it('监控查询失败时说明无法判断是否缺号', async () => {
+    vi.spyOn(client, 'getOps').mockResolvedValue({ enabled: false })
+    await service.tick()
+    await after(31)
+    expect(alerts()[0]).toContain('无法判断是否缺号')
+    expect(alerts()[0]).toContain('监控未启用')
+  })
+
+  it('仅模拟时不报警；发送失败下一轮重发', async () => {
+    shop.catalog.mockResolvedValue([])
+    service.save({ ...structuredClone(cfg), dryRun: true })
+    await service.tick()
+    await after(60)
+    expect(alerts()).toHaveLength(0)
+    service.save(structuredClone(cfg))
+    await service.tick()
+    bot.send.mockRejectedValueOnce(Error('网络故障'))
+    await after(31)
+    await after(1)
+    expect(alerts()).toHaveLength(2)
+    await after(1)
+    expect(alerts()).toHaveLength(2)
+  })
+})
