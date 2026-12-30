@@ -112,6 +112,7 @@ onMounted(load)
       <p class="muted" style="margin-bottom: 0">
         转换站：用 sub2api 里的 <code>ws_</code> 代理登录，一个邮箱导出全部工作空间。
         Session Studio：用站点自己的出口登录，不使用代理池；一次登录只得到一个工作空间；需要邮箱验证码或手机验证的账号会失败。
+        选转换站时，报 Turnstile 失败的账号自动改用 Session Studio 再授权一次。
         保存后，下一批账号起生效。
       </p>
     </n-card>

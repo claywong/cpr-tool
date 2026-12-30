@@ -4,6 +4,8 @@ import { FieldCrypto } from '../src/db/crypto'
 import { scrub } from '../src/lib/mask'
 import { formatCst } from '../src/services/guard'
 import { parseAccountLines } from '../src/lib/parse-accounts'
+import { AuthSiteRouter, type AuthProvider } from '../src/clients/auth-router'
+import type { AuthInput, AuthResult, AuthSiteClient } from '../src/clients/auth-site-client'
 
 describe('parseAccountLines', () => {
   it('解析合法行并统一小写邮箱', () => {
@@ -77,5 +79,58 @@ describe('formatCst', () => {
   it('UTC 时间转东八区', () => {
     expect(formatCst('2026-12-02T05:08:09.163Z')).toBe('2026-12-02 13:08:09')
     expect(formatCst('2026-12-02T20:30:00Z')).toBe('2026-12-03 04:30:00') // 跨日
+  })
+})
+
+describe('AuthSiteRouter：转换站 Turnstile 失败时改用 Session Studio', () => {
+  const input = (email: string): AuthInput => ({ email, password: 'pw-secret', mfaSecret: 'MFASECRET' })
+  const accounts = [input('a@example.com'), input('b@example.com'), input('c@example.com')]
+  const opts = { proxyPool: [], timeoutMs: 1000 }
+  const convertResults: AuthResult[] = [
+    { email: 'a@example.com', status: 'success', accounts: [] },
+    { email: 'b@example.com', status: 'failed', errorMessage: 'OpenAI 登录触发 Turnstile，自动求解失败' },
+    { email: 'c@example.com', status: 'failed', errorMessage: '密码错误' },
+  ]
+  const setup = (provider: AuthProvider, session: AuthSiteClient['authorizeBatch']) => {
+    const calls: string[][] = []
+    const router = new AuthSiteRouter(
+      {
+        convert: { authorizeBatch: async () => convertResults },
+        session: {
+          authorizeBatch: (batch, o) => {
+            calls.push(batch.map((a) => a.email))
+            return session(batch, o)
+          },
+        },
+      },
+      () => provider,
+    )
+    return { router, calls }
+  }
+
+  it('只重做 Turnstile 账号，成功时用 Session Studio 的结果', async () => {
+    const { router, calls } = setup('convert', async () => [{ email: 'b@example.com', status: 'success', accounts: [] }])
+    const out = await router.authorizeBatch(accounts, opts)
+    expect(calls).toEqual([['b@example.com']])
+    expect(out.map((r) => r.status)).toEqual(['success', 'success', 'failed'])
+  })
+
+  it('Session Studio 也失败或抛错时，保留两边原因，其他账号结果不变', async () => {
+    const failed = setup('convert', async () => [{ email: 'b@example.com', status: 'failed', errorMessage: '该账号需要邮箱验证码' }])
+    expect((await failed.router.authorizeBatch(accounts, opts))[1].errorMessage).toMatch(/Turnstile.*Session Studio：该账号需要邮箱验证码/)
+
+    const crashed = setup('convert', async () => {
+      throw new Error('页面打不开 pw-secret')
+    })
+    const out = await crashed.router.authorizeBatch(accounts, opts)
+    expect(out[0].status).toBe('success')
+    expect(out[1].errorMessage).toContain('页面打不开')
+    expect(out[1].errorMessage).not.toContain('pw-secret')
+  })
+
+  it('当前通道是 Session Studio 时只调用一次', async () => {
+    const { router, calls } = setup('session', async () => convertResults)
+    await router.authorizeBatch(accounts, opts)
+    expect(calls).toHaveLength(1)
   })
 })

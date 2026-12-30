@@ -185,6 +185,8 @@ pending ──► authorizing ──► authorized ──► importing ──►
 | 转换站 | `convert` | 7.1 的流程。用 `ws_` 代理池，一个邮箱导出全部工作空间 |
 | Session Studio | `session` | `https://session.ameng2027.xyz/`（`SESSION_SITE_URL`）的「失效重登」，见下 |
 
+自动回退（2026-12-30）：通道是转换站时，报 Turnstile 失败的账号自动用 Session Studio 再授权一次（`AuthSiteRouter.fallbackOnTurnstile`）。其他失败不回退。两边都失败时，错误信息保留两边的原因。回退的账号同样只得到一个工作空间，其密码和 MFA 密钥会发给 Session Studio。
+
 Session Studio（`SessionStudioClient`，2026-12-15 用一个真实账号实测）：
 
 1. 点击「失效重登」，往 `#relogin-input` 填入每行 `邮箱----密码----MFA密钥`；多账号时把 `#relogin-concurrency` 设为 2；点击 `#start-relogin`，再点 `#confirm-relogin`。
